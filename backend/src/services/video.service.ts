@@ -53,6 +53,10 @@ export interface MuxWebhookPayload {
     duration?: number;
     aspect_ratio?: string;
     passthrough?: string;
+    new_asset_settings?: {
+      passthrough?: string;
+      playback_policy?: string[];
+    };
     playback_ids?: Array<{
       id: string;
       policy: 'signed' | 'public' | string;
@@ -376,6 +380,7 @@ export class VideoService {
     webhookSecret: string,
   ): Promise<void> {
     if (!signatureHeader || signatureHeader.trim().length === 0) {
+      console.warn('[Mux Webhook] Rejected request: missing Mux-Signature header');
       throw unauthorized('Missing Mux-Signature header');
     }
 
@@ -396,16 +401,19 @@ export class VideoService {
     }
 
     if (!timestampStr || v1Signatures.length === 0) {
+      console.warn('[Mux Webhook] Rejected request: malformed Mux-Signature header');
       throw unauthorized('Malformed Mux-Signature header');
     }
 
     const timestampSeconds = Number(timestampStr);
     if (!Number.isFinite(timestampSeconds)) {
+      console.warn('[Mux Webhook] Rejected request: invalid timestamp');
       throw unauthorized('Invalid Mux webhook timestamp');
     }
 
     const nowSeconds = Math.floor(this.nowProvider().getTime() / 1000);
     if (Math.abs(nowSeconds - timestampSeconds) > WEBHOOK_TOLERANCE_SECONDS) {
+      console.warn('[Mux Webhook] Rejected request: timestamp outside tolerance window');
       throw unauthorized('Mux webhook signature timestamp outside tolerance window');
     }
 
@@ -416,6 +424,7 @@ export class VideoService {
       timingSafeEqualHex(sig, expectedSig),
     );
     if (!matched) {
+      console.warn('[Mux Webhook] Rejected request: invalid HMAC-SHA256 signature');
       throw unauthorized('Invalid Mux webhook signature');
     }
   }
@@ -442,6 +451,7 @@ export class VideoService {
     try {
       payload = JSON.parse(rawBody) as MuxWebhookPayload;
     } catch {
+      console.warn('[Mux Webhook] Rejected verified payload: invalid JSON body');
       throw badRequest('Mux webhook body must be valid JSON');
     }
 
@@ -450,13 +460,25 @@ export class VideoService {
 
     // Idempotency guard: ignore duplicate event deliveries cleanly.
     if (eventId) {
-      const { data: existingEvent } = await adminSupabase
+      const { data: existingEvent, error: lookupError } = await adminSupabase
         .from('mux_webhook_events')
         .select('event_id')
         .eq('event_id', eventId)
         .maybeSingle<{ event_id: string }>();
 
+      if (lookupError) {
+        console.error('[Mux Webhook] Idempotency lookup failed:', lookupError.message);
+        throw new AppError(
+          'Failed to check webhook idempotency state',
+          'INTERNAL_ERROR',
+          500,
+        );
+      }
+
       if (existingEvent) {
+        console.info(
+          `[Mux Webhook] Skipping duplicate event id=${eventId} type=${eventType}`,
+        );
         return {
           processed: false,
           duplicate: true,
@@ -475,7 +497,8 @@ export class VideoService {
       eventType.startsWith('video.asset.')
         ? (data.id ?? payload.object?.id ?? null)
         : (data.asset_id ?? null);
-    const passthroughLessonId = isUuid(data.passthrough) ? data.passthrough : null;
+    const rawPassthrough = data.passthrough ?? data.new_asset_settings?.passthrough;
+    const passthroughLessonId = isUuid(rawPassthrough) ? rawPassthrough : null;
 
     // Resolve target lesson by passthrough lesson ID, mux_asset_id, or mux_upload_id.
     const lesson = await this.findLessonForWebhook(adminSupabase, {
@@ -486,19 +509,36 @@ export class VideoService {
 
     let updatedStatus: VideoProcessingStatus | undefined;
 
-    if (lesson) {
+    if (!lesson) {
+      console.warn(
+        `[Mux Webhook] No matching lesson found for event=${eventId ?? 'none'} type=${eventType}`,
+      );
+    } else {
+      let updateError: { message: string } | null = null;
+
       if (eventType === 'video.upload.asset_created') {
-        updatedStatus = 'processing';
-        await adminSupabase
-          .from('lessons')
-          .update({
-            mux_upload_id: muxUploadId ?? lesson.mux_upload_id,
-            mux_asset_id: muxAssetId ?? lesson.mux_asset_id,
-            video_id: muxAssetId ?? lesson.video_id,
-            video_status: 'processing',
-            video_error_message: null,
-          })
-          .eq('id', lesson.id);
+        // Guard against out-of-order delivery downgrading an already-ready same asset.
+        const isSameReadyAsset =
+          lesson.video_status === 'ready' &&
+          Boolean(muxAssetId) &&
+          lesson.mux_asset_id === muxAssetId;
+
+        if (isSameReadyAsset) {
+          updatedStatus = 'ready';
+        } else {
+          updatedStatus = 'processing';
+          const res = await adminSupabase
+            .from('lessons')
+            .update({
+              mux_upload_id: muxUploadId ?? lesson.mux_upload_id,
+              mux_asset_id: muxAssetId ?? lesson.mux_asset_id,
+              video_id: muxAssetId ?? lesson.video_id,
+              video_status: 'processing',
+              video_error_message: null,
+            })
+            .eq('id', lesson.id);
+          updateError = res.error;
+        }
       } else if (eventType === 'video.asset.ready') {
         const signedPlayback = (data.playback_ids ?? []).find(
           (p) => p.policy === 'signed',
@@ -506,15 +546,17 @@ export class VideoService {
 
         if (!signedPlayback?.id) {
           updatedStatus = 'errored';
-          await adminSupabase
+          const res = await adminSupabase
             .from('lessons')
             .update({
               mux_asset_id: muxAssetId ?? lesson.mux_asset_id,
+              mux_playback_id: null,
               video_status: 'errored',
               video_error_message:
                 'Mux asset ready event missing a signed playback ID. Public playback IDs are not permitted.',
             })
             .eq('id', lesson.id);
+          updateError = res.error;
         } else {
           updatedStatus = 'ready';
           const durationSeconds =
@@ -522,7 +564,7 @@ export class VideoService {
               ? Math.max(1, Math.round(data.duration))
               : lesson.duration_seconds;
 
-          await adminSupabase
+          const res = await adminSupabase
             .from('lessons')
             .update({
               mux_asset_id: muxAssetId ?? lesson.mux_asset_id,
@@ -534,6 +576,7 @@ export class VideoService {
               video_error_message: null,
             })
             .eq('id', lesson.id);
+          updateError = res.error;
         }
       } else if (
         eventType === 'video.asset.errored' ||
@@ -543,21 +586,24 @@ export class VideoService {
         const errorDetails =
           data.errors?.messages?.join('; ') ||
           data.error?.message ||
+          data.error?.type ||
           'Mux reported a video processing error.';
 
-        await adminSupabase
+        const res = await adminSupabase
           .from('lessons')
           .update({
+            mux_upload_id: muxUploadId ?? lesson.mux_upload_id,
             mux_asset_id: muxAssetId ?? lesson.mux_asset_id,
             video_status: 'errored',
             video_error_message: errorDetails,
           })
           .eq('id', lesson.id);
+        updateError = res.error;
       } else if (eventType === 'video.upload.cancelled') {
         // Only reset if the lesson does not already have a ready video.
         if (lesson.video_status !== 'ready') {
           updatedStatus = 'none';
-          await adminSupabase
+          const res = await adminSupabase
             .from('lessons')
             .update({
               mux_upload_id: null,
@@ -565,22 +611,53 @@ export class VideoService {
               video_error_message: null,
             })
             .eq('id', lesson.id);
+          updateError = res.error;
         }
+      }
+
+      if (updateError) {
+        console.error(
+          `[Mux Webhook] Failed updating lesson=${lesson.id} for event=${eventType}:`,
+          updateError.message,
+        );
+        throw new AppError(
+          'Failed to update lesson video status from Mux webhook',
+          'INTERNAL_ERROR',
+          500,
+        );
       }
     }
 
     if (eventId) {
-      await adminSupabase.from('mux_webhook_events').upsert(
-        {
-          event_id: eventId,
-          event_type: eventType,
-          mux_asset_id: muxAssetId,
-          mux_upload_id: muxUploadId,
-          lesson_id: lesson?.id ?? null,
-        },
-        { onConflict: 'event_id', ignoreDuplicates: true },
-      );
+      const { error: recordError } = await adminSupabase
+        .from('mux_webhook_events')
+        .upsert(
+          {
+            event_id: eventId,
+            event_type: eventType,
+            mux_asset_id: muxAssetId,
+            mux_upload_id: muxUploadId,
+            lesson_id: lesson?.id ?? null,
+          },
+          { onConflict: 'event_id', ignoreDuplicates: true },
+        );
+
+      if (recordError) {
+        console.error(
+          `[Mux Webhook] Failed recording idempotency event=${eventId}:`,
+          recordError.message,
+        );
+        throw new AppError(
+          'Failed to record processed Mux webhook event',
+          'INTERNAL_ERROR',
+          500,
+        );
+      }
     }
+
+    console.info(
+      `[Mux Webhook] Processed event=${eventId ?? 'none'} type=${eventType} lesson=${lesson?.id ?? 'unmatched'} status=${updatedStatus ?? 'unchanged'}`,
+    );
 
     return {
       processed: true,

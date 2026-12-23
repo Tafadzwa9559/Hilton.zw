@@ -261,7 +261,30 @@ describe('Mux Private Video Infrastructure — Direct Uploads, Webhooks, Signed 
     expect(db.lessons[0].mux_playback_id).toBe('signed-pb-id-99');
     expect(db.lessons[0].duration_seconds).toBe(429);
 
-    // 7. video.asset.errored records error state cleanly
+    // 7. Out-of-order video.upload.asset_created for the SAME already-ready asset does not downgrade status
+    const lateAssetCreatedBody = JSON.stringify({
+      id: 'evt-mux-002b',
+      type: 'video.upload.asset_created',
+      data: {
+        id: 'mux-upload-live-99',
+        asset_id: 'mux-asset-live-99',
+        new_asset_settings: { passthrough: IDS.lesson1 },
+      },
+    });
+    const lateSig = signMuxWebhook(lateAssetCreatedBody, env.MUX_WEBHOOK_SECRET, nowSec);
+    const lateRes = await app.request(
+      '/api/webhooks/mux',
+      {
+        method: 'POST',
+        headers: { 'Mux-Signature': lateSig },
+        body: lateAssetCreatedBody,
+      },
+      env,
+    );
+    expect(lateRes.status).toBe(200);
+    expect(db.lessons[0].video_status).toBe('ready');
+
+    // 8. video.asset.errored records error state cleanly
     const assetErroredBody = JSON.stringify({
       id: 'evt-mux-003',
       type: 'video.asset.errored',
@@ -284,6 +307,63 @@ describe('Mux Private Video Infrastructure — Direct Uploads, Webhooks, Signed 
     expect(res3.status).toBe(200);
     expect(db.lessons[0].video_status).toBe('errored');
     expect(db.lessons[0].video_error_message).toContain('Corrupted video container');
+
+    // 9. video.upload.errored (with passthrough nested in new_asset_settings) records upload error
+    db.lessons[1].mux_upload_id = 'mux-upload-err-2';
+    db.lessons[1].video_status = 'waiting_upload';
+    const uploadErroredBody = JSON.stringify({
+      id: 'evt-mux-004',
+      type: 'video.upload.errored',
+      data: {
+        id: 'mux-upload-err-2',
+        new_asset_settings: { passthrough: IDS.lesson2 },
+        error: { type: 'upload_error', message: 'Upload stream interrupted' },
+      },
+    });
+    // Also verify multiple v1 signatures (secret rotation format)
+    const rotatedSig = `t=${nowSec},v1=${'a'.repeat(64)},v1=${crypto
+      .createHmac('sha256', env.MUX_WEBHOOK_SECRET)
+      .update(`${nowSec}.${uploadErroredBody}`)
+      .digest('hex')}`;
+    const res4 = await app.request(
+      '/api/webhooks/mux',
+      {
+        method: 'POST',
+        headers: { 'Mux-Signature': rotatedSig },
+        body: uploadErroredBody,
+      },
+      env,
+    );
+    expect(res4.status).toBe(200);
+    expect(db.lessons[1].video_status).toBe('errored');
+    expect(db.lessons[1].video_error_message).toContain('Upload stream interrupted');
+
+    // 10. video.asset.ready with ONLY a public playback ID is rejected and never saved as ready
+    db.lessons[2].mux_asset_id = 'mux-asset-public-3';
+    db.lessons[2].mux_playback_id = null;
+    db.lessons[2].video_status = 'processing';
+    const publicOnlyReadyBody = JSON.stringify({
+      id: 'evt-mux-005',
+      type: 'video.asset.ready',
+      data: {
+        id: 'mux-asset-public-3',
+        passthrough: IDS.lesson3,
+        playback_ids: [{ id: 'public-pb-id-forbidden', policy: 'public' }],
+      },
+    });
+    const validSig5 = signMuxWebhook(publicOnlyReadyBody, env.MUX_WEBHOOK_SECRET, nowSec);
+    const res5 = await app.request(
+      '/api/webhooks/mux',
+      {
+        method: 'POST',
+        headers: { 'Mux-Signature': validSig5 },
+        body: publicOnlyReadyBody,
+      },
+      env,
+    );
+    expect(res5.status).toBe(200);
+    expect(db.lessons[2].video_status).toBe('errored');
+    expect(db.lessons[2].mux_playback_id).toBeNull();
   });
 
   it('signs valid RS256 Mux playback JWTs, supports token refresh, blocks locked/unenrolled students, and saves resume position', async () => {

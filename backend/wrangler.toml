@@ -1,7 +1,8 @@
-name = "hiltonzw-api"
+name = "hilton-zw-api"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
+keep_vars = true
 
 [vars]
 ENVIRONMENT = "production"
@@ -9,18 +10,3 @@ LOCAL_DEV_ORIGIN = "http://localhost:5173"
 TELEGRAM_INVITE_TTL_HOURS = "24"
 MIN_LESSON_COMPLETION_PERCENT = "90"
 MUX_PLAYBACK_TOKEN_TTL_SECONDS = "900"
-
-# Configure production secrets via `wrangler secret put <NAME>`:
-# - SUPABASE_URL
-# - SUPABASE_PUBLISHABLE_KEY
-# - SUPABASE_SECRET_KEY
-# - MUX_TOKEN_ID
-# - MUX_TOKEN_SECRET
-# - MUX_SIGNING_KEY_ID
-# - MUX_SIGNING_PRIVATE_KEY
-# - MUX_WEBHOOK_SECRET
-# - TELEGRAM_BOT_TOKEN
-# - TELEGRAM_CHANNEL_ID
-# - TELEGRAM_WEBHOOK_SECRET
-# - SUPER_ADMIN_SETUP_SECRET (temporary one-time secret; delete after initial Super Admin creation)
-# - FRONTEND_URL
