@@ -1,4 +1,4 @@
-name = "hilton-zw-api"
+name = "hiltonzw-api"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
