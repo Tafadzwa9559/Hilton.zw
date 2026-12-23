@@ -4,7 +4,7 @@ compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 
 [vars]
-ENVIRONMENT = "development"
+ENVIRONMENT = "production"
 LOCAL_DEV_ORIGIN = "http://localhost:5173"
 TELEGRAM_INVITE_TTL_HOURS = "24"
 MIN_LESSON_COMPLETION_PERCENT = "90"
