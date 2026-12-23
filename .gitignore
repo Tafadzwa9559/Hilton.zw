@@ -1,0 +1,15 @@
+# Environment & Secret Files (never commit)
+.env
+.env.local
+.env.*.local
+.dev.vars
+
+# Dependencies & Build Artifacts
+node_modules
+dist
+.wrangler
+coverage
+
+# OS & Editor Files
+.DS_Store
+*.log
