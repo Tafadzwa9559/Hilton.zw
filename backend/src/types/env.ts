@@ -39,6 +39,7 @@ export interface Env {
 }
 
 export interface AppVariables {
+  requestId: string;
   authUser: AuthenticatedUser;
   accessToken: string;
   userSupabase: SupabaseClient;

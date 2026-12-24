@@ -43,10 +43,12 @@ export class TelegramService {
   private readonly nowProvider: () => Date;
 
   constructor(
-    fetcher: typeof fetch = fetch,
+    fetcher?: typeof fetch,
     nowProvider: () => Date = () => new Date(),
   ) {
-    this.fetcher = fetcher;
+    this.fetcher = fetcher
+      ? (input, init) => fetcher(input, init)
+      : (input, init) => globalThis.fetch(input, init);
     this.nowProvider = nowProvider;
   }
 

@@ -8,7 +8,6 @@ import type {
 import {
   getAllowedOrigins,
   getMuxPlaybackTokenTtlSeconds,
-  requireEnvValue,
 } from '../config/env';
 import { AppError, badRequest, notFound, unauthorized } from '../utils/errors';
 
@@ -94,10 +93,14 @@ export class VideoService {
   private readonly nowProvider: () => Date;
 
   constructor(
-    fetcher: typeof fetch = fetch,
+    fetcher?: typeof fetch,
     nowProvider: () => Date = () => new Date(),
   ) {
-    this.fetcher = fetcher;
+    // Wrap globalThis.fetch in an arrow function so Cloudflare Workers (workerd)
+    // never throws `TypeError: Illegal invocation` when invoked from a class field.
+    this.fetcher = fetcher
+      ? (input, init) => fetcher(input, init)
+      : (input, init) => globalThis.fetch(input, init);
     this.nowProvider = nowProvider;
   }
 
@@ -109,29 +112,34 @@ export class VideoService {
     env: Env,
     request: MuxDirectUploadRequest,
   ): Promise<MuxDirectUploadResult> {
-    const authHeader = this.buildMuxAuthHeader(env);
+    const operation = 'mux.create_direct_upload';
+    const authHeader = this.buildMuxAuthHeader(env, operation);
     const allowedOrigins = getAllowedOrigins(env);
     const corsOrigin =
       request.corsOrigin && allowedOrigins.includes(request.corsOrigin)
         ? request.corsOrigin
         : (allowedOrigins[0] ?? 'http://localhost:5173');
 
-    const response = await this.fetcher(`${MUX_API_BASE}/uploads`, {
-      method: 'POST',
-      headers: {
-        Authorization: authHeader,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        cors_origin: corsOrigin,
-        timeout: 3600,
-        new_asset_settings: {
-          playback_policy: ['signed'],
-          passthrough: request.lessonId,
-          video_quality: 'basic',
+    const response = await this.performMuxFetch(
+      `${MUX_API_BASE}/uploads`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
         },
-      }),
-    });
+        body: JSON.stringify({
+          cors_origin: corsOrigin,
+          timeout: 3600,
+          new_asset_settings: {
+            playback_policy: ['signed'],
+            passthrough: request.lessonId,
+            video_quality: 'basic',
+          },
+        }),
+      },
+      operation,
+    );
 
     const payload = (await response.json().catch(() => ({}))) as MuxApiEnvelope<{
       id?: string;
@@ -140,11 +148,12 @@ export class VideoService {
     }>;
 
     if (!response.ok || !payload.data?.id || !payload.data?.url) {
-      throw new AppError(
-        'Failed to create Mux direct upload URL',
-        'EXTERNAL_SERVICE_ERROR',
-        502,
+      throw this.classifyMuxHttpError(
+        response.status,
         payload.error,
+        operation,
+        'Failed to create Mux direct upload URL',
+        'MUX_UPLOAD_ERROR',
       );
     }
 
@@ -163,9 +172,10 @@ export class VideoService {
    * Extracts ONLY signed playback IDs (never returns public playback IDs).
    */
   async getAssetMetadata(env: Env, assetId: string): Promise<MuxAssetMetadata> {
-    const authHeader = this.buildMuxAuthHeader(env);
+    const operation = 'mux.get_asset_metadata';
+    const authHeader = this.buildMuxAuthHeader(env, operation);
 
-    const response = await this.fetcher(
+    const response = await this.performMuxFetch(
       `${MUX_API_BASE}/assets/${encodeURIComponent(assetId)}`,
       {
         method: 'GET',
@@ -173,6 +183,7 @@ export class VideoService {
           Authorization: authHeader,
         },
       },
+      operation,
     );
 
     if (response.status === 404) {
@@ -189,11 +200,12 @@ export class VideoService {
     }>;
 
     if (!response.ok || !payload.data?.id) {
-      throw new AppError(
-        'Failed to retrieve Mux asset metadata',
-        'EXTERNAL_SERVICE_ERROR',
-        502,
+      throw this.classifyMuxHttpError(
+        response.status,
         payload.error,
+        operation,
+        'Failed to retrieve Mux asset metadata',
+        'MUX_API_ERROR',
       );
     }
 
@@ -219,9 +231,10 @@ export class VideoService {
     env: Env,
     uploadId: string,
   ): Promise<{ upload_id: string; status: string; asset_id: string | null }> {
-    const authHeader = this.buildMuxAuthHeader(env);
+    const operation = 'mux.get_direct_upload_status';
+    const authHeader = this.buildMuxAuthHeader(env, operation);
 
-    const response = await this.fetcher(
+    const response = await this.performMuxFetch(
       `${MUX_API_BASE}/uploads/${encodeURIComponent(uploadId)}`,
       {
         method: 'GET',
@@ -229,6 +242,7 @@ export class VideoService {
           Authorization: authHeader,
         },
       },
+      operation,
     );
 
     if (response.status === 404) {
@@ -242,11 +256,12 @@ export class VideoService {
     }>;
 
     if (!response.ok || !payload.data?.id) {
-      throw new AppError(
-        'Failed to retrieve Mux upload status',
-        'EXTERNAL_SERVICE_ERROR',
-        502,
+      throw this.classifyMuxHttpError(
+        response.status,
         payload.error,
+        operation,
+        'Failed to retrieve Mux upload status',
+        'MUX_API_ERROR',
       );
     }
 
@@ -263,9 +278,10 @@ export class VideoService {
    */
   async deleteAsset(env: Env, assetId: string): Promise<void> {
     if (!assetId.trim()) return;
-    const authHeader = this.buildMuxAuthHeader(env);
+    const operation = 'mux.delete_asset';
+    const authHeader = this.buildMuxAuthHeader(env, operation);
 
-    const response = await this.fetcher(
+    const response = await this.performMuxFetch(
       `${MUX_API_BASE}/assets/${encodeURIComponent(assetId.trim())}`,
       {
         method: 'DELETE',
@@ -273,6 +289,7 @@ export class VideoService {
           Authorization: authHeader,
         },
       },
+      operation,
     );
 
     if (response.status === 404 || response.status === 204 || response.ok) {
@@ -280,11 +297,12 @@ export class VideoService {
     }
 
     const payload = (await response.json().catch(() => ({}))) as MuxApiEnvelope<unknown>;
-    throw new AppError(
-      'Failed to delete Mux video asset',
-      'EXTERNAL_SERVICE_ERROR',
-      502,
+    throw this.classifyMuxHttpError(
+      response.status,
       payload.error,
+      operation,
+      'Failed to delete Mux video asset',
+      'MUX_API_ERROR',
     );
   }
 
@@ -293,9 +311,10 @@ export class VideoService {
    */
   async cancelDirectUpload(env: Env, uploadId: string): Promise<void> {
     if (!uploadId.trim()) return;
-    const authHeader = this.buildMuxAuthHeader(env);
+    const operation = 'mux.cancel_direct_upload';
+    const authHeader = this.buildMuxAuthHeader(env, operation);
 
-    const response = await this.fetcher(
+    const response = await this.performMuxFetch(
       `${MUX_API_BASE}/uploads/${encodeURIComponent(uploadId.trim())}/cancel`,
       {
         method: 'PUT',
@@ -303,16 +322,20 @@ export class VideoService {
           Authorization: authHeader,
         },
       },
+      operation,
     );
 
     if (response.status === 404 || response.status === 400 || response.ok) {
       return;
     }
 
-    throw new AppError(
+    const payload = (await response.json().catch(() => ({}))) as MuxApiEnvelope<unknown>;
+    throw this.classifyMuxHttpError(
+      response.status,
+      payload.error,
+      operation,
       'Failed to cancel Mux direct upload',
-      'EXTERNAL_SERVICE_ERROR',
-      502,
+      'MUX_API_ERROR',
     );
   }
 
@@ -337,8 +360,16 @@ export class VideoService {
     }
 
     const playbackId = lesson.mux_playback_id.trim();
-    const signingKeyId = requireEnvValue(env, 'MUX_SIGNING_KEY_ID');
-    const privateKeyRaw = requireEnvValue(env, 'MUX_SIGNING_PRIVATE_KEY');
+    const signingKeyId = this.requireMuxEnv(
+      env,
+      'MUX_SIGNING_KEY_ID',
+      'mux.sign_playback_jwt',
+    );
+    const privateKeyRaw = this.requireMuxEnv(
+      env,
+      'MUX_SIGNING_PRIVATE_KEY',
+      'mux.sign_playback_jwt',
+    );
 
     const ttlSeconds = getMuxPlaybackTokenTtlSeconds(env);
     const nowSeconds = Math.floor(this.nowProvider().getTime() / 1000);
@@ -347,13 +378,43 @@ export class VideoService {
     // Refresh proactively at ~75% of TTL (minimum 30s) so long videos never interrupt.
     const refreshAfterSeconds = Math.max(30, Math.floor(ttlSeconds * 0.75));
 
-    const cryptoKey = await importRsaPrivateKey(privateKeyRaw);
+    let cryptoKey: CryptoKey;
+    try {
+      cryptoKey = await importRsaPrivateKey(privateKeyRaw);
+    } catch (err) {
+      const diag = describeKeyFormatSafely(privateKeyRaw);
+      throw new AppError(
+        'Mux signing key configuration is invalid. Verify MUX_SIGNING_PRIVATE_KEY is a valid base64 or PEM RSA private key.',
+        'MUX_SIGNING_ERROR',
+        500,
+        {
+          operation: 'mux.import_signing_key',
+          internalMessage: `${err instanceof Error ? `${err.name}: ${err.message}` : String(err)} [format=${diag.format}, length=${diag.length}, quoted=${diag.quoted}]`,
+        },
+      );
+    }
 
-    const [playbackToken, thumbnailToken, storyboardToken] = await Promise.all([
-      signMuxJwt(cryptoKey, signingKeyId, playbackId, 'v', exp),
-      signMuxJwt(cryptoKey, signingKeyId, playbackId, 't', exp),
-      signMuxJwt(cryptoKey, signingKeyId, playbackId, 's', exp),
-    ]);
+    let playbackToken: string;
+    let thumbnailToken: string;
+    let storyboardToken: string;
+    try {
+      [playbackToken, thumbnailToken, storyboardToken] = await Promise.all([
+        signMuxJwt(cryptoKey, signingKeyId, playbackId, 'v', exp),
+        signMuxJwt(cryptoKey, signingKeyId, playbackId, 't', exp),
+        signMuxJwt(cryptoKey, signingKeyId, playbackId, 's', exp),
+      ]);
+    } catch (err) {
+      throw new AppError(
+        'Failed to sign Mux playback token',
+        'MUX_SIGNING_ERROR',
+        500,
+        {
+          operation: 'mux.sign_playback_jwt',
+          internalMessage:
+            err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+        },
+      );
+    }
 
     return {
       provider: 'mux',
@@ -444,7 +505,11 @@ export class VideoService {
     rawBody: string,
     signatureHeader: string | undefined,
   ): Promise<MuxWebhookResult> {
-    const webhookSecret = requireEnvValue(env, 'MUX_WEBHOOK_SECRET');
+    const webhookSecret = this.requireMuxEnv(
+      env,
+      'MUX_WEBHOOK_SECRET',
+      'mux.webhook',
+    );
     await this.verifyWebhookSignature(rawBody, signatureHeader, webhookSecret);
 
     let payload: MuxWebhookPayload;
@@ -813,10 +878,123 @@ export class VideoService {
     return null;
   }
 
-  private buildMuxAuthHeader(env: Env): string {
-    const tokenId = requireEnvValue(env, 'MUX_TOKEN_ID');
-    const tokenSecret = requireEnvValue(env, 'MUX_TOKEN_SECRET');
-    return `Basic ${btoa(`${tokenId}:${tokenSecret}`)}`;
+  private requireMuxEnv(
+    env: Env,
+    key:
+      | 'MUX_TOKEN_ID'
+      | 'MUX_TOKEN_SECRET'
+      | 'MUX_SIGNING_KEY_ID'
+      | 'MUX_SIGNING_PRIVATE_KEY'
+      | 'MUX_WEBHOOK_SECRET',
+    operation: string,
+  ): string {
+    const value = env[key];
+    if (!value || value.trim().length === 0) {
+      throw new AppError(
+        `Mux configuration error: missing ${key} secret on server`,
+        'MUX_CONFIG_ERROR',
+        500,
+        {
+          operation,
+          internalMessage: `Missing required Cloudflare Worker secret ${key}`,
+        },
+      );
+    }
+    return value.trim();
+  }
+
+  private buildMuxAuthHeader(env: Env, operation: string): string {
+    const tokenId = this.requireMuxEnv(env, 'MUX_TOKEN_ID', operation);
+    const tokenSecret = this.requireMuxEnv(env, 'MUX_TOKEN_SECRET', operation);
+    try {
+      return `Basic ${btoa(`${tokenId}:${tokenSecret}`)}`;
+    } catch (err) {
+      throw new AppError(
+        'Mux API credentials contain invalid non-ASCII characters',
+        'MUX_CONFIG_ERROR',
+        500,
+        {
+          operation,
+          internalMessage:
+            err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+        },
+      );
+    }
+  }
+
+  private async performMuxFetch(
+    url: string,
+    init: RequestInit,
+    operation: string,
+  ): Promise<Response> {
+    try {
+      const fetchFn = this.fetcher;
+      return await fetchFn(url, init);
+    } catch (err) {
+      throw new AppError(
+        'Unable to connect to the Mux Video API',
+        'MUX_API_ERROR',
+        502,
+        {
+          operation,
+          internalMessage:
+            err instanceof Error ? `${err.name}: ${err.message}` : String(err),
+        },
+      );
+    }
+  }
+
+  private classifyMuxHttpError(
+    status: number,
+    muxError: { type?: string; messages?: string[] } | undefined,
+    operation: string,
+    fallbackMessage: string,
+    defaultCode: 'MUX_UPLOAD_ERROR' | 'MUX_API_ERROR',
+  ): AppError {
+    const muxDetail = [
+      muxError?.type ? `type=${muxError.type}` : null,
+      muxError?.messages?.length ? muxError.messages.join('; ') : null,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    if (status === 401 || status === 403) {
+      return new AppError(
+        'Mux API authentication failed. Verify MUX_TOKEN_ID, MUX_TOKEN_SECRET, and Mux Video write permissions.',
+        'MUX_AUTH_ERROR',
+        502,
+        {
+          operation,
+          details: muxError,
+          internalMessage: `Mux HTTP ${status} ${muxDetail}`.trim(),
+        },
+      );
+    }
+
+    if (status >= 400 && status < 500) {
+      const safeHint = muxError?.type ? ` (${muxError.type})` : '';
+      return new AppError(
+        `${fallbackMessage}${safeHint}`,
+        defaultCode,
+        502,
+        {
+          operation,
+          details: muxError,
+          internalMessage: `Mux HTTP ${status} ${muxDetail}`.trim(),
+        },
+      );
+    }
+
+    return new AppError(
+      'Mux Video API returned an upstream server error. Please try again.',
+      'MUX_API_ERROR',
+      502,
+      {
+        operation,
+        details: muxError,
+        internalMessage: `Mux HTTP ${status} ${muxDetail}`.trim(),
+      },
+    );
   }
 }
 
@@ -856,41 +1034,185 @@ async function signMuxJwt(
 /**
  * Imports a Mux RSA private signing key into Web Crypto.
  * Supports:
- *  - Base64-encoded PEM (Mux Dashboard default format)
- *  - Raw PEM (`BEGIN PRIVATE KEY` PKCS#8 or `BEGIN RSA PRIVATE KEY` PKCS#1)
- *  - Raw Base64 DER bytes (PKCS#8)
+ *  - Base64-encoded PEM (Mux Dashboard default export, PKCS#1 or PKCS#8)
+ *  - Raw PEM (`BEGIN RSA PRIVATE KEY` PKCS#1 or `BEGIN PRIVATE KEY` PKCS#8)
+ *  - Escaped newlines (`\n` / `\r\n`), single-line space-separated PEM, surrounding quotes, UTF-8 BOM
+ *  - Raw Base64 or Base64url DER bytes (PKCS#1 or PKCS#8, even without PEM headers)
  */
-async function importRsaPrivateKey(rawKey: string): Promise<CryptoKey> {
-  let pemOrBase64 = rawKey.trim().replace(/\\n/g, '\n');
+export async function importRsaPrivateKey(rawKey: string): Promise<CryptoKey> {
+  let normalized = stripBomAndQuotes(rawKey).replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n');
 
-  // Mux Dashboard exports base64(PEM). Unwrap once if decoded text is PEM.
-  if (!pemOrBase64.includes('-----BEGIN')) {
-    try {
-      const decoded = atob(pemOrBase64.replace(/\s+/g, ''));
-      if (decoded.includes('-----BEGIN')) {
-        pemOrBase64 = decoded;
-      }
-    } catch {
-      // Fall through to standard DER decode.
+  // Unwrap base64-encoded PEM (Mux Dashboard exports base64(PEM)).
+  // Supports up to 2 unwrap passes in case a base64 PEM was encoded once more.
+  for (let pass = 0; pass < 2; pass++) {
+    if (normalized.includes('-----BEGIN')) break;
+    const decodedText = tryDecodeBase64Utf8(normalized);
+    if (!decodedText) break;
+    const cleanedDecoded = stripBomAndQuotes(decodedText)
+      .replace(/\\r\\n/g, '\n')
+      .replace(/\\n/g, '\n');
+    if (cleanedDecoded.includes('-----BEGIN')) {
+      normalized = cleanedDecoded;
+      break;
+    }
+    // Check if it looks like double-encoded base64 (ASCII base64 chars only)
+    if (/^[A-Za-z0-9+/=_\-\s]+$/.test(cleanedDecoded) && cleanedDecoded.length >= 64) {
+      normalized = cleanedDecoded;
+    } else {
+      break;
     }
   }
 
-  const isPkcs1 = pemOrBase64.includes('BEGIN RSA PRIVATE KEY');
-  const cleanedBase64 = pemOrBase64
-    .replace(/-----BEGIN [A-Z0-9 ]+-----/g, '')
-    .replace(/-----END [A-Z0-9 ]+-----/g, '')
-    .replace(/\s+/g, '');
+  if (/-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----/i.test(normalized)) {
+    throw new Error('Detected a public key; MUX_SIGNING_PRIVATE_KEY must be an RSA private key');
+  }
+
+  if (
+    /-----BEGIN ENCRYPTED PRIVATE KEY-----/i.test(normalized) ||
+    /Proc-Type:\s*4,ENCRYPTED/i.test(normalized)
+  ) {
+    throw new Error('Encrypted private keys are not supported; provide an unencrypted RSA private key');
+  }
+
+  const hasPkcs1Header = /-----BEGIN RSA PRIVATE KEY-----/i.test(normalized);
+  const cleanedBase64 = normalizeBase64(
+    normalized
+      .replace(/-----BEGIN [A-Z0-9 -]+-----/gi, '')
+      .replace(/-----END [A-Z0-9 -]+-----/gi, '')
+      .replace(/\s+/g, ''),
+  );
+
+  if (cleanedBase64.length < 64) {
+    throw new Error('Private key payload is too short to be a valid RSA key');
+  }
 
   const derBytes = base64ToUint8Array(cleanedBase64);
-  const pkcs8Bytes = isPkcs1 ? wrapPkcs1InPkcs8(derBytes) : derBytes;
+  const pkcs1Detected = hasPkcs1Header || isPkcs1Der(derBytes);
+  const primaryBytes = pkcs1Detected ? wrapPkcs1InPkcs8(derBytes) : derBytes;
 
-  return crypto.subtle.importKey(
-    'pkcs8',
-    pkcs8Bytes.buffer as ArrayBuffer,
-    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-    false,
-    ['sign'],
-  );
+  try {
+    return await crypto.subtle.importKey(
+      'pkcs8',
+      primaryBytes.slice().buffer,
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+      false,
+      ['sign'],
+    );
+  } catch (primaryErr) {
+    // Fallback: if headerless DER wasn't detected as PKCS#1, try wrapping once.
+    if (!pkcs1Detected) {
+      try {
+        const wrapped = wrapPkcs1InPkcs8(derBytes);
+        return await crypto.subtle.importKey(
+          'pkcs8',
+          wrapped.slice().buffer,
+          { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+          false,
+          ['sign'],
+        );
+      } catch {
+        // Re-throw primary error below.
+      }
+    }
+    throw primaryErr;
+  }
+}
+
+/**
+ * Produces strictly non-sensitive format diagnostics for server logs.
+ * NEVER includes key characters, base64 slices, or decoded bytes.
+ */
+function describeKeyFormatSafely(rawKey: string): {
+  format: string;
+  length: number;
+  quoted: boolean;
+} {
+  const trimmed = rawKey.replace(/^\uFEFF/, '').trim();
+  const quoted =
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"));
+  const unwrapped = stripBomAndQuotes(trimmed);
+
+  let format = 'unknown';
+  if (/-----BEGIN RSA PRIVATE KEY-----/i.test(unwrapped)) {
+    format = 'pem_pkcs1';
+  } else if (/-----BEGIN PRIVATE KEY-----/i.test(unwrapped)) {
+    format = 'pem_pkcs8';
+  } else if (/-----BEGIN ENCRYPTED PRIVATE KEY-----/i.test(unwrapped)) {
+    format = 'pem_encrypted';
+  } else if (/-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----/i.test(unwrapped)) {
+    format = 'pem_public_key';
+  } else {
+    const decoded = tryDecodeBase64Utf8(unwrapped);
+    if (decoded && /-----BEGIN RSA PRIVATE KEY-----/i.test(decoded)) {
+      format = 'base64_pem_pkcs1';
+    } else if (decoded && /-----BEGIN PRIVATE KEY-----/i.test(decoded)) {
+      format = 'base64_pem_pkcs8';
+    } else if (decoded && /-----BEGIN [A-Z0-9 ]*PUBLIC KEY-----/i.test(decoded)) {
+      format = 'base64_pem_public_key';
+    } else if (unwrapped.length < 64) {
+      format = 'too_short';
+    } else {
+      format = 'raw_base64_or_der';
+    }
+  }
+
+  return { format, length: unwrapped.length, quoted };
+}
+
+function stripBomAndQuotes(value: string): string {
+  let out = value.replace(/^\uFEFF/, '').trim();
+  if (
+    (out.startsWith('"') && out.endsWith('"')) ||
+    (out.startsWith("'") && out.endsWith("'"))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function normalizeBase64(value: string): string {
+  const std = value.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+  const remainder = std.length % 4;
+  if (remainder === 2) return `${std}==`;
+  if (remainder === 3) return `${std}=`;
+  return std;
+}
+
+function tryDecodeBase64Utf8(value: string): string | null {
+  try {
+    const normalized = normalizeBase64(value);
+    if (!normalized || normalized.length % 4 === 1) return null;
+    return atob(normalized);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Inspects ASN.1 DER bytes to determine whether the structure is a PKCS#1
+ * RSAPrivateKey (`SEQUENCE { INTEGER 0, INTEGER modulus, ... }`) rather than
+ * a PKCS#8 PrivateKeyInfo (`SEQUENCE { INTEGER 0, SEQUENCE algId, ... }`).
+ */
+function isPkcs1Der(bytes: Uint8Array): boolean {
+  if (bytes.length < 10 || bytes[0] !== 0x30) return false;
+  let offset = 1;
+  const lenByte = bytes[offset++];
+  if (lenByte & 0x80) {
+    const numLenBytes = lenByte & 0x7f;
+    if (numLenBytes === 0 || offset + numLenBytes >= bytes.length) return false;
+    offset += numLenBytes;
+  }
+  if (
+    offset + 4 >= bytes.length ||
+    bytes[offset] !== 0x02 ||
+    bytes[offset + 1] !== 0x01 ||
+    bytes[offset + 2] !== 0x00
+  ) {
+    return false;
+  }
+  offset += 3;
+  return bytes[offset] === 0x02;
 }
 
 /**

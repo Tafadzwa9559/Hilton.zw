@@ -15,25 +15,54 @@ export type ErrorCode =
   | 'SETUP_DISABLED'
   | 'SUPER_ADMIN_ALREADY_EXISTS'
   | 'CONFIGURATION_ERROR'
+  | 'MUX_CONFIG_ERROR'
+  | 'MUX_AUTH_ERROR'
+  | 'MUX_UPLOAD_ERROR'
+  | 'MUX_API_ERROR'
+  | 'MUX_SIGNING_ERROR'
+  | 'DATABASE_ERROR'
   | 'EXTERNAL_SERVICE_ERROR'
   | 'INTERNAL_ERROR';
+
+export interface AppErrorOptions {
+  details?: unknown;
+  operation?: string;
+  internalMessage?: string;
+}
 
 export class AppError extends Error {
   public readonly status: ContentfulStatusCode;
   public readonly code: ErrorCode;
   public readonly details?: unknown;
+  public readonly operation?: string;
+  public readonly internalMessage?: string;
 
   constructor(
     message: string,
     code: ErrorCode,
     status: ContentfulStatusCode,
-    details?: unknown,
+    detailsOrOptions?: unknown,
   ) {
     super(message);
     this.name = 'AppError';
     this.code = code;
     this.status = status;
-    this.details = details;
+
+    if (
+      detailsOrOptions &&
+      typeof detailsOrOptions === 'object' &&
+      !Array.isArray(detailsOrOptions) &&
+      ('operation' in detailsOrOptions ||
+        'internalMessage' in detailsOrOptions ||
+        'details' in detailsOrOptions)
+    ) {
+      const opts = detailsOrOptions as AppErrorOptions;
+      this.details = opts.details;
+      this.operation = opts.operation;
+      this.internalMessage = opts.internalMessage;
+    } else {
+      this.details = detailsOrOptions;
+    }
   }
 }
 

@@ -516,6 +516,7 @@ export function createAdminRoutes(
   // Private Video Uploads & Asset Lifecycle (Mux Video — Super Admin only)
   // -------------------------------------------------------------------------
   router.post('/videos/upload', superAdminMiddleware, async (c) => {
+    const requestId = c.get('requestId');
     const body = await c.req.json().catch(() => {
       throw badRequest('Request body must be valid JSON');
     });
@@ -535,9 +536,21 @@ export function createAdminRoutes(
 
     // If replacing an existing Mux video asset, delete the old asset cleanly.
     if (existingLesson.mux_asset_id) {
-      await videoService
-        .deleteAsset(c.env, existingLesson.mux_asset_id)
-        .catch(() => undefined);
+      try {
+        await videoService.deleteAsset(c.env, existingLesson.mux_asset_id);
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            event: 'mux_replace_asset_cleanup_failed',
+            request_id: requestId,
+            operation: 'mux.delete_replaced_asset',
+            lesson_id: parsed.lesson_id,
+            error_type: err instanceof Error ? err.name : typeof err,
+            error_message: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
     }
 
     await lessonService.updateLesson(adminSupabase, parsed.lesson_id, {
@@ -549,6 +562,18 @@ export function createAdminRoutes(
       video_error_message: null,
       video_aspect_ratio: null,
     });
+
+    console.info(
+      JSON.stringify({
+        level: 'info',
+        event: 'mux_direct_upload_created',
+        request_id: requestId,
+        operation: 'admin.videos.upload',
+        lesson_id: parsed.lesson_id,
+        upload_id: upload.upload_id,
+        cors_origin: upload.cors_origin,
+      }),
+    );
 
     return ok(c, upload, 'Mux direct upload URL created successfully', 201);
   });

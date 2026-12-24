@@ -463,7 +463,10 @@ export class LessonService {
       .maybeSingle<Lesson>();
 
     if (error) {
-      throw new AppError('Failed to fetch lesson', 'INTERNAL_ERROR', 500, error.message);
+      throw new AppError('Failed to fetch lesson from database', 'DATABASE_ERROR', 500, {
+        operation: 'db.lessons.get_for_admin',
+        internalMessage: `${error.code ?? 'DB_ERR'}: ${error.message}`,
+      });
     }
     if (!data) {
       throw notFound('Lesson not found');
@@ -499,7 +502,10 @@ export class LessonService {
       if (error.code === '23503') {
         throw notFound('Course or module not found');
       }
-      throw new AppError('Failed to create lesson', 'INTERNAL_ERROR', 500, error.message);
+      throw new AppError('Failed to create lesson in database', 'DATABASE_ERROR', 500, {
+        operation: 'db.lessons.create',
+        internalMessage: `${error.code ?? 'DB_ERR'}: ${error.message}`,
+      });
     }
 
     return data;
@@ -524,7 +530,10 @@ export class LessonService {
       if (error.code === '23503') {
         throw notFound('Specified module does not exist');
       }
-      throw new AppError('Failed to update lesson', 'INTERNAL_ERROR', 500, error.message);
+      throw new AppError('Failed to update lesson in database', 'DATABASE_ERROR', 500, {
+        operation: 'db.lessons.update',
+        internalMessage: `${error.code ?? 'DB_ERR'}: ${error.message}`,
+      });
     }
 
     if (!data) {
@@ -543,7 +552,10 @@ export class LessonService {
       .maybeSingle<{ id: string }>();
 
     if (error) {
-      throw new AppError('Failed to delete lesson', 'INTERNAL_ERROR', 500, error.message);
+      throw new AppError('Failed to delete lesson from database', 'DATABASE_ERROR', 500, {
+        operation: 'db.lessons.delete',
+        internalMessage: `${error.code ?? 'DB_ERR'}: ${error.message}`,
+      });
     }
     if (!data) {
       throw notFound('Lesson not found');

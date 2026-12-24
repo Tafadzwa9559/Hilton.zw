@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index';
-import { VideoService } from '../src/services/video.service';
+import { VideoService, importRsaPrivateKey } from '../src/services/video.service';
 import { LessonService } from '../src/services/lesson.service';
 import { ProgressService } from '../src/services/progress.service';
 import { CompletionService } from '../src/services/completion.service';
@@ -516,5 +516,407 @@ describe('Mux Private Video Infrastructure — Direct Uploads, Webhooks, Signed 
       data: { last_position_seconds: number };
     };
     expect(resumePb.data.last_position_seconds).toBe(42);
+  });
+
+  it('prevents Cloudflare Workers Illegal invocation on default fetch and returns safe error codes + structured production logs for all upload failure modes', async () => {
+    const db = createSeededDatabase();
+    db.profiles.push({
+      id: IDS.superAdmin1,
+      full_name: 'Hilton Super Admin',
+      email: 'superadmin@hilton.zw',
+      phone_number: '+263 77 000 0000',
+      role: 'super_admin',
+      created_at: '2026-12-23T10:00:00.000Z',
+      updated_at: '2026-12-23T10:00:00.000Z',
+    });
+
+    const factory = createMockSupabaseFactory(db, {
+      [SUPER_ADMIN_TOKEN]: { id: IDS.superAdmin1, email: 'superadmin@hilton.zw' },
+      [STUDENT_TOKEN]: { id: IDS.student1, email: 'tendai@example.co.zw' },
+    });
+
+    const prodEnv = createTestEnv({ ENVIRONMENT: 'production' });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    try {
+      // 1. Cloudflare Workers `workerd` strict `this` check on global fetch
+      const strictWorkerdFetch = function (
+        this: unknown,
+        url: RequestInfo | URL,
+        init?: RequestInit,
+      ) {
+        if (this !== undefined && this !== globalThis) {
+          throw new TypeError('Illegal invocation');
+        }
+        const urlStr = String(url);
+        if (urlStr.endsWith('/uploads') && init?.method === 'POST') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                data: {
+                  id: 'mux-upload-workerd-ok',
+                  url: 'https://storage.googleapis.com/mux-workerd-ok',
+                  status: 'waiting',
+                },
+              }),
+              { status: 201, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(new Response(null, { status: 204 }));
+      } as unknown as typeof fetch;
+
+      vi.stubGlobal('fetch', strictWorkerdFetch);
+      try {
+        const defaultApp = createApp({
+          supabaseFactory: factory,
+          videoService: new VideoService(),
+        });
+        const okRes = await defaultApp.request(
+          '/api/admin/videos/upload',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+              'Content-Type': 'application/json',
+              'cf-ray': 'ray-workerd-test-1',
+            },
+            body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+          },
+          prodEnv,
+        );
+        expect(okRes.status).toBe(201);
+        expect(okRes.headers.get('X-Request-Id')).toBe('ray-workerd-test-1');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      // 2. Missing MUX_TOKEN_ID returns MUX_CONFIG_ERROR (not generic INTERNAL_ERROR) and logs in production
+      errorSpy.mockClear();
+      const missingEnvApp = createApp({ supabaseFactory: factory });
+      const missingRes = await missingEnvApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+            'cf-ray': 'ray-missing-mux',
+          },
+          body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+        },
+        createTestEnv({ ENVIRONMENT: 'production', MUX_TOKEN_ID: '' }),
+      );
+      expect(missingRes.status).toBe(500);
+      const missingJson = (await missingRes.json()) as {
+        message: string;
+        error: { code: string; request_id: string };
+      };
+      expect(missingJson.error.code).toBe('MUX_CONFIG_ERROR');
+      expect(missingJson.error.request_id).toBe('ray-missing-mux');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const missingLog = JSON.parse(String(errorSpy.mock.calls[0][0])) as Record<
+        string,
+        unknown
+      >;
+      expect(missingLog.request_id).toBe('ray-missing-mux');
+      expect(missingLog.operation).toBe('mux.create_direct_upload');
+      expect(missingLog.code).toBe('MUX_CONFIG_ERROR');
+
+      // 3. Mux 401 authentication failure returns MUX_AUTH_ERROR and never logs secrets
+      errorSpy.mockClear();
+      const authFailFetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: { type: 'unauthorized', messages: ['Invalid credentials'] },
+          }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      const authFailApp = createApp({
+        supabaseFactory: factory,
+        videoService: new VideoService(authFailFetch as unknown as typeof fetch),
+      });
+      const authFailRes = await authFailApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+            'cf-ray': 'ray-mux-401',
+          },
+          body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+        },
+        prodEnv,
+      );
+      expect(authFailRes.status).toBe(502);
+      const authFailJson = (await authFailRes.json()) as {
+        error: { code: string; request_id: string };
+      };
+      expect(authFailJson.error.code).toBe('MUX_AUTH_ERROR');
+      expect(authFailJson.error.request_id).toBe('ray-mux-401');
+      const authFailLogRaw = String(errorSpy.mock.calls[0][0]);
+      expect(authFailLogRaw).not.toContain(prodEnv.MUX_TOKEN_SECRET);
+      expect(authFailLogRaw).not.toContain(SUPER_ADMIN_TOKEN);
+
+      // 4. Mux 400 upload rejection returns MUX_UPLOAD_ERROR
+      errorSpy.mockClear();
+      const badReqFetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: {
+              type: 'invalid_parameters',
+              messages: ['cors_origin must be a valid origin'],
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+      const badReqApp = createApp({
+        supabaseFactory: factory,
+        videoService: new VideoService(badReqFetch as unknown as typeof fetch),
+      });
+      const badReqRes = await badReqApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+        },
+        prodEnv,
+      );
+      expect(badReqRes.status).toBe(502);
+      const badReqJson = (await badReqRes.json()) as { error: { code: string } };
+      expect(badReqJson.error.code).toBe('MUX_UPLOAD_ERROR');
+
+      // 5. Network failure calling Mux API returns MUX_API_ERROR
+      errorSpy.mockClear();
+      const netFailFetch = vi
+        .fn()
+        .mockRejectedValue(new TypeError('Network connection lost'));
+      const netFailApp = createApp({
+        supabaseFactory: factory,
+        videoService: new VideoService(netFailFetch as unknown as typeof fetch),
+      });
+      const netFailRes = await netFailApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+        },
+        prodEnv,
+      );
+      expect(netFailRes.status).toBe(502);
+      const netFailJson = (await netFailRes.json()) as { error: { code: string } };
+      expect(netFailJson.error.code).toBe('MUX_API_ERROR');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+
+      // 6. Malformed MUX_SIGNING_PRIVATE_KEY returns MUX_SIGNING_ERROR and never leaks key
+      errorSpy.mockClear();
+      const badSignRes = await missingEnvApp.request(
+        `/api/lessons/${IDS.lesson2}/playback`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${STUDENT_TOKEN}` },
+        },
+        createTestEnv({
+          ENVIRONMENT: 'production',
+          MUX_SIGNING_PRIVATE_KEY: 'not-a-valid-rsa-key-secret',
+        }),
+      );
+      // Lesson 2 is locked for student1 (403); test Lesson 1 which is unlocked & ready
+      expect(badSignRes.status).toBe(403);
+      db.lessons[0].video_status = 'ready';
+      db.lessons[0].mux_playback_id = 'mux-signed-playback-1';
+      const badSignLesson1 = await missingEnvApp.request(
+        `/api/lessons/${IDS.lesson1}/playback`,
+        {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${STUDENT_TOKEN}` },
+        },
+        createTestEnv({
+          ENVIRONMENT: 'production',
+          MUX_SIGNING_PRIVATE_KEY: 'not-a-valid-rsa-key-secret',
+        }),
+      );
+      expect(badSignLesson1.status).toBe(500);
+      const badSignJson = (await badSignLesson1.json()) as {
+        error: { code: string };
+      };
+      expect(badSignJson.error.code).toBe('MUX_SIGNING_ERROR');
+      expect(String(errorSpy.mock.calls[0][0])).not.toContain(
+        'not-a-valid-rsa-key-secret',
+      );
+
+      // 7. Invalid lesson_id returns 400 VALIDATION_ERROR; unknown UUID returns 404 NOT_FOUND
+      const invalidUuidRes = await authFailApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ lesson_id: 'not-a-uuid' }),
+        },
+        prodEnv,
+      );
+      expect(invalidUuidRes.status).toBe(400);
+      expect(
+        ((await invalidUuidRes.json()) as { error: { code: string } }).error.code,
+      ).toBe('VALIDATION_ERROR');
+
+      const missingLessonRes = await authFailApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            lesson_id: '99999999-9999-4999-8999-999999999999',
+          }),
+        },
+        prodEnv,
+      );
+      expect(missingLessonRes.status).toBe(404);
+      expect(
+        ((await missingLessonRes.json()) as { error: { code: string } }).error.code,
+      ).toBe('NOT_FOUND');
+
+      // 8. Supabase DB error during lesson lookup returns DATABASE_ERROR with structured log
+      errorSpy.mockClear();
+      const failingDbFactory = {
+        createUserClient: factory.createUserClient,
+        createAdminClient: () =>
+          ({
+            from: () => ({
+              select: () => ({
+                eq: () => ({
+                  maybeSingle: async () => ({
+                    data: null,
+                    error: {
+                      code: '42703',
+                      message: 'column lessons.mux_upload_id does not exist',
+                    },
+                  }),
+                }),
+              }),
+            }),
+          }) as unknown as ReturnType<typeof factory.createAdminClient>,
+      };
+      const dbErrApp = createApp({ supabaseFactory: failingDbFactory });
+      const dbErrRes = await dbErrApp.request(
+        '/api/admin/videos/upload',
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${SUPER_ADMIN_TOKEN}`,
+            'Content-Type': 'application/json',
+            'cf-ray': 'ray-db-42703',
+          },
+          body: JSON.stringify({ lesson_id: IDS.lesson1 }),
+        },
+        prodEnv,
+      );
+      expect(dbErrRes.status).toBe(500);
+      const dbErrJson = (await dbErrRes.json()) as {
+        error: { code: string; request_id: string };
+      };
+      expect(dbErrJson.error.code).toBe('DATABASE_ERROR');
+      expect(dbErrJson.error.request_id).toBe('ray-db-42703');
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const dbErrLog = JSON.parse(String(errorSpy.mock.calls[0][0])) as Record<
+        string,
+        unknown
+      >;
+      expect(dbErrLog.operation).toBe('db.lessons.get_for_admin');
+      expect(dbErrLog.code).toBe('DATABASE_ERROR');
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('imports all valid Mux RSA private key formats (PKCS#1, PKCS#8, base64 PEM, escaped newlines, quotes, headerless DER, base64url) and rejects invalid/public keys safely', async () => {
+    // Generate a fresh RSA-2048 keypair and export in BOTH PKCS#1 (Mux default) and PKCS#8
+    const kp = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const publicKeyPem = kp.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pkcs1Pem = kp.privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
+    const pkcs8Pem = kp.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const pkcs1DerB64 = kp.privateKey.export({ type: 'pkcs1', format: 'der' }).toString('base64');
+    const pkcs8DerB64 = kp.privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64');
+
+    const base64Pkcs1Pem = Buffer.from(pkcs1Pem, 'utf8').toString('base64');
+    const base64Pkcs8Pem = Buffer.from(pkcs8Pem, 'utf8').toString('base64');
+    const doubleBase64Pkcs1 = Buffer.from(base64Pkcs1Pem, 'utf8').toString('base64');
+    const escapedNewlinesPkcs1 = pkcs1Pem.replace(/\n/g, '\\n');
+    const singleLineSpacedPkcs1 = pkcs1Pem.replace(/\n/g, ' ');
+    const quotedBase64Pkcs1 = `"${base64Pkcs1Pem}"`;
+    const base64UrlUnpaddedPkcs1Der = pkcs1DerB64
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    const validVariants: Array<[string, string]> = [
+      ['raw PKCS#1 PEM', pkcs1Pem],
+      ['raw PKCS#8 PEM', pkcs8Pem],
+      ['base64-encoded PKCS#1 PEM (Mux Dashboard default)', base64Pkcs1Pem],
+      ['base64-encoded PKCS#8 PEM', base64Pkcs8Pem],
+      ['double-base64 PKCS#1 PEM', doubleBase64Pkcs1],
+      ['escaped \\n PKCS#1 PEM', escapedNewlinesPkcs1],
+      ['single-line space-separated PKCS#1 PEM', singleLineSpacedPkcs1],
+      ['double-quoted base64 PKCS#1 PEM', quotedBase64Pkcs1],
+      ['headerless raw PKCS#1 DER base64', pkcs1DerB64],
+      ['headerless raw PKCS#8 DER base64', pkcs8DerB64],
+      ['base64url unpadded PKCS#1 DER', base64UrlUnpaddedPkcs1Der],
+    ];
+
+    const db = createSeededDatabase();
+    const videoService = new VideoService();
+
+    for (const [label, keyInput] of validVariants) {
+      const cryptoKey = await importRsaPrivateKey(keyInput);
+      expect(cryptoKey.type, `Failed to import ${label}`).toBe('private');
+
+      // End-to-end RS256 signed JWT verification against matching public key
+      const playback = await videoService.generateAuthorizedPlayback(
+        createTestEnv({ MUX_SIGNING_PRIVATE_KEY: keyInput }),
+        db.lessons[0],
+        IDS.student1,
+      );
+      const [hB64, pB64, sB64] = playback.playback_token.split('.');
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${hB64}.${pB64}`);
+      verifier.end();
+      const verified = verifier.verify(
+        publicKeyPem,
+        Buffer.from(sB64.replace(/-/g, '+').replace(/_/g, '/'), 'base64'),
+      );
+      expect(verified, `RS256 signature verification failed for ${label}`).toBe(true);
+    }
+
+    // Reject public key pasted by mistake
+    await expect(importRsaPrivateKey(publicKeyPem)).rejects.toThrow(/public key/i);
+
+    // Reject encrypted PEM cleanly
+    await expect(
+      importRsaPrivateKey(
+        '-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFDjBABgkqhkiG9w0BBQ0wMzAbBgkqhkiG9w0BBQwwDgQI\n-----END ENCRYPTED PRIVATE KEY-----',
+      ),
+    ).rejects.toThrow(/encrypted/i);
+
+    // Reject short / wrong secret (e.g., signing key ID pasted into private key field)
+    await expect(importRsaPrivateKey('7f8a9b0c-1234-4567-890a-bcdef1234567')).rejects.toThrow(
+      /too short/i,
+    );
   });
 });

@@ -59,6 +59,15 @@ export function createApp(deps: AppDependencies = {}) {
   const app = new Hono<AppBindings>();
 
   app.onError(errorHandler);
+  app.use('*', async (c, next) => {
+    const requestId =
+      c.req.header('cf-ray') ||
+      c.req.header('x-request-id') ||
+      crypto.randomUUID();
+    c.set('requestId', requestId);
+    c.header('X-Request-Id', requestId);
+    await next();
+  });
   app.use('*', corsMiddleware);
 
   // OpenAPI 3.1 JSON spec & Swagger UI (/openapi.json and /docs)

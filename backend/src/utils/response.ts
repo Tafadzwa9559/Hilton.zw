@@ -13,6 +13,7 @@ export interface ApiErrorResponse {
   message: string;
   error: {
     code: ErrorCode;
+    request_id?: string;
     details?: unknown;
   };
 }
@@ -37,11 +38,20 @@ export function fail(
   code: ErrorCode,
   status: ContentfulStatusCode,
   details?: unknown,
+  requestId?: string,
 ) {
+  const errorObj: ApiErrorResponse['error'] = { code };
+  if (requestId) {
+    errorObj.request_id = requestId;
+  }
+  if (details !== undefined) {
+    errorObj.details = details;
+  }
+
   const payload: ApiErrorResponse = {
     success: false,
     message,
-    error: details !== undefined ? { code, details } : { code },
+    error: errorObj,
   };
   return c.json(payload, status);
 }
