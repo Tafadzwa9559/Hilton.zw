@@ -2,8 +2,8 @@ import type { LearningTopic } from '../types';
 
 /**
  * Static educational overview content for the public Landing Page.
- * All dynamic student, course, lesson, progress, Telegram, and admin data
- * is retrieved from the Hilton.zw Cloudflare Worker API.
+ * All dynamic student, course, lesson, assessment, certificate, Telegram,
+ * and administrative records are served from the Hilton.zw API and Supabase.
  */
 export const LEARNING_TOPICS: LearningTopic[] = [
   {
@@ -67,19 +67,20 @@ export const LEARNING_TOPICS: LearningTopic[] = [
 export const HOW_IT_WORKS_STEPS = [
   {
     step: 'STEP 1',
-    title: 'Create Your Account',
-    description: 'Students register and access the learning platform.',
+    title: 'Register & Get Approved',
+    description:
+      'Students create an account, verify their email address, and receive administrator approval to begin studying.',
   },
   {
     step: 'STEP 2',
-    title: 'Complete Your Course',
+    title: 'Complete Lessons & Assessments',
     description:
-      'Students watch structured lessons in order. The next lesson unlocks after completing the previous lesson.',
+      'Watch each structured lesson in sequence and pass its 10-question assessment to unlock the next lesson.',
   },
   {
     step: 'STEP 3',
-    title: 'Join the Community',
+    title: 'Earn Your Certificate & Join',
     description:
-      'After completing the course, students unlock access to the private Telegram community.',
+      'Upon completing all lessons and assessments, receive your verified PDF certificate and private Telegram community access.',
   },
 ];

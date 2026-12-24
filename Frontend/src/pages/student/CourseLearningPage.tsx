@@ -754,12 +754,12 @@ export function CourseLearningPage() {
                     </p>
                     <p className="text-[11px] text-[#64748B]">
                       {isCurrentLessonCompleted
-                        ? 'Completed and verified by backend'
+                        ? 'Lesson completed'
                         : isPlaying
-                          ? `Tracking active video playback · requires at least ${requiredPct}% verified watch time`
+                          ? `Tracking lesson playback · requires at least ${requiredPct}% watch time`
                           : lastPositionSeconds > 0
                             ? `Saved resume position: ${formatClockTime(lastPositionSeconds)}`
-                            : `Press play to begin · requires at least ${requiredPct}% verified watch time`}
+                            : `Press play to begin · requires at least ${requiredPct}% watch time`}
                     </p>
                   </div>
 

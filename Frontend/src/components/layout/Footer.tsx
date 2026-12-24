@@ -54,6 +54,14 @@ export function Footer() {
                   How It Works
                 </a>
               </li>
+              <li>
+                <Link
+                  to="/verify"
+                  className="inline-flex min-h-[36px] items-center hover:text-[#2563EB] transition-colors"
+                >
+                  Verify Certificate
+                </Link>
+              </li>
             </ul>
           </div>
 

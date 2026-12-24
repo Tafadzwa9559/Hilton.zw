@@ -605,7 +605,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
       '/api/lessons/{lessonId}/playback': {
         get: {
           tags: ['Lessons'],
-          summary: 'Generate signed Cloudflare Stream playback URLs for an authorized lesson',
+          summary: 'Generate signed Mux playback credentials for an authorized lesson',
           security: bearerAuth,
           parameters: [{ $ref: '#/components/parameters/LessonId' }],
           responses: {
@@ -1129,7 +1129,7 @@ export function buildOpenApiSpec(serverUrl?: string) {
       '/api/admin/lessons/{lessonId}': {
         get: {
           tags: ['Admin'],
-          summary: 'Admin lesson preview including signed Cloudflare Stream playback',
+          summary: 'Admin lesson preview including signed Mux playback credentials',
           security: bearerAuth,
           parameters: [{ $ref: '#/components/parameters/LessonId' }],
           responses: {

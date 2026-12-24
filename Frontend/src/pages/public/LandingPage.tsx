@@ -17,7 +17,7 @@ import { ButtonLink } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { Badge } from '../../components/ui/Badge';
 import { FOREX_MEDIA } from '../../assets';
-import { HOW_IT_WORKS_STEPS, LEARNING_TOPICS } from '../../data/mockData';
+import { HOW_IT_WORKS_STEPS, LEARNING_TOPICS } from '../../data/landingContent';
 import { publicApi } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import type { ApiPublicCourse } from '../../types/api';
