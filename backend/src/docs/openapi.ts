@@ -159,6 +159,11 @@ export function buildOpenApiSpec(serverUrl?: string) {
                     'VALIDATION_ERROR',
                     'UNAUTHORIZED',
                     'FORBIDDEN',
+                    'EMAIL_NOT_VERIFIED',
+                    'ACCOUNT_PENDING_APPROVAL',
+                    'ACCOUNT_REJECTED',
+                    'ACCOUNT_SUSPENDED',
+                    'ACCOUNT_DELETED',
                     'NOT_FOUND',
                     'CONFLICT',
                     'LESSON_LOCKED',
@@ -185,8 +190,39 @@ export function buildOpenApiSpec(serverUrl?: string) {
             email: { type: 'string', format: 'email' },
             phone_number: { type: ['string', 'null'] },
             role: { type: 'string', enum: ['student', 'admin', 'super_admin'] },
+            account_status: {
+              type: 'string',
+              enum: ['pending_verification', 'pending_approval', 'approved', 'rejected', 'suspended'],
+            },
+            email_verified: { type: 'boolean' },
+            email_verified_at: { type: ['string', 'null'], format: 'date-time' },
+            approved_by: { type: ['string', 'null'], format: 'uuid' },
+            approved_at: { type: ['string', 'null'], format: 'date-time' },
+            status_updated_at: { type: ['string', 'null'], format: 'date-time' },
+            status_reason: { type: ['string', 'null'] },
             created_at: { type: 'string', format: 'date-time' },
             updated_at: { type: 'string', format: 'date-time' },
+          },
+        },
+        AccountApprovalLog: {
+          type: 'object',
+          required: ['id', 'target_user_id', 'actor_user_id', 'previous_status', 'new_status', 'created_at'],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            target_user_id: { type: 'string', format: 'uuid' },
+            actor_user_id: { type: 'string', format: 'uuid' },
+            actor_name: { type: 'string' },
+            actor_email: { type: 'string' },
+            previous_status: {
+              type: 'string',
+              enum: ['pending_verification', 'pending_approval', 'approved', 'rejected', 'suspended'],
+            },
+            new_status: {
+              type: 'string',
+              enum: ['pending_verification', 'pending_approval', 'approved', 'rejected', 'suspended'],
+            },
+            reason: { type: ['string', 'null'] },
+            created_at: { type: 'string', format: 'date-time' },
           },
         },
         AdminStudentSummary: {
@@ -1260,6 +1296,374 @@ export function buildOpenApiSpec(serverUrl?: string) {
           summary: 'Retrieve Mux asset metadata',
           security: bearerAuth,
           parameters: [{ $ref: '#/components/parameters/VideoId' }],
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/accounts': {
+        get: {
+          tags: ['Admin'],
+          summary: 'List all user accounts and approval counts (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            {
+              name: 'status',
+              in: 'query',
+              schema: {
+                type: 'string',
+                enum: ['all', 'pending_verification', 'pending_approval', 'approved', 'rejected', 'suspended'],
+              },
+            },
+            {
+              name: 'search',
+              in: 'query',
+              schema: { type: 'string' },
+            },
+          ],
+          responses: {
+            '200': successEnvelope({
+              type: 'object',
+              properties: {
+                accounts: { type: 'array', items: { $ref: '#/components/schemas/Profile' } },
+                counts: { type: 'object' },
+              },
+            }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/admin/accounts/{userId}': {
+        get: {
+          tags: ['Admin'],
+          summary: 'Get account profile and approval audit history (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'userId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: {
+            '200': successEnvelope({
+              type: 'object',
+              properties: {
+                account: { $ref: '#/components/schemas/Profile' },
+                approval_logs: { type: 'array', items: { $ref: '#/components/schemas/AccountApprovalLog' } },
+              },
+            }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/accounts/{userId}/approve': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Approve a verified user account (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'userId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } },
+              },
+            },
+          },
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/accounts/{userId}/reject': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Reject a user registration (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'userId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } },
+              },
+            },
+          },
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/accounts/{userId}/suspend': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Suspend a user account and revoke platform access immediately (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'userId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } },
+              },
+            },
+          },
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/accounts/{userId}/reactivate': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Reactivate a suspended or rejected account (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'userId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          requestBody: {
+            content: {
+              'application/json': {
+                schema: { type: 'object', properties: { reason: { type: 'string', maxLength: 500 } } },
+              },
+            },
+          },
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/assessments/lessons/{lessonId}': {
+        get: {
+          tags: ['Assessments'],
+          summary: 'Get student assessment status and attempt summary (never reveals answers)',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/assessments/lessons/{lessonId}/start': {
+        post: {
+          tags: ['Assessments'],
+          summary: 'Start a 10-question assessment attempt after completing the lesson video',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: {
+            '201': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/assessments/attempts/{attemptId}/submit': {
+        post: {
+          tags: ['Assessments'],
+          summary: 'Submit all 10 assessment answers for authoritative server-side marking',
+          security: bearerAuth,
+          parameters: [
+            { name: 'attemptId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '409': errorResponses['400'],
+          },
+        },
+      },
+      '/api/assessments/attempts/{attemptId}': {
+        get: {
+          tags: ['Assessments'],
+          summary: 'Retrieve graded results and explanations for a student own submitted attempt',
+          security: bearerAuth,
+          parameters: [
+            { name: 'attemptId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/admin/assessments/settings': {
+        get: {
+          tags: ['Admin'],
+          summary: 'Retrieve global assessment settings (pass mark & video completion threshold)',
+          security: bearerAuth,
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+        put: {
+          tags: ['Admin'],
+          summary: 'Update global assessment pass mark and rules (Super Admin only)',
+          security: bearerAuth,
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+      },
+      '/api/admin/assessments/analytics': {
+        get: {
+          tags: ['Admin'],
+          summary: 'Retrieve student, lesson, and per-question assessment performance analytics',
+          security: bearerAuth,
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+      },
+      '/api/admin/assessments/lessons/{lessonId}': {
+        get: {
+          tags: ['Admin'],
+          summary: 'Retrieve full lesson assessment with questions, correct answers, and explanations',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+        put: {
+          tags: ['Admin'],
+          summary: 'Create or update lesson assessment metadata',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+      },
+      '/api/admin/assessments/lessons/{lessonId}/questions': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Add a validated 4-option single-correct question to a lesson assessment',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: { '201': successEnvelope({ type: 'object' }) },
+        },
+      },
+      '/api/admin/assessments/lessons/{lessonId}/publish': {
+        patch: {
+          tags: ['Admin'],
+          summary: 'Publish or unpublish a lesson assessment (enforces 10 valid questions)',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/LessonId' }],
+          responses: { '200': successEnvelope({ type: 'object' }) },
+        },
+      },
+      '/api/certificates': {
+        get: {
+          tags: ['Certificates'],
+          summary: 'List earned completion certificates for the authenticated student',
+          security: bearerAuth,
+          responses: {
+            '200': successEnvelope({ type: 'array', items: { type: 'object' } }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/certificates/courses/{courseId}/issue': {
+        post: {
+          tags: ['Certificates'],
+          summary: 'Idempotently issue or retrieve a completion certificate after backend-verified course completion',
+          security: bearerAuth,
+          parameters: [{ $ref: '#/components/parameters/CourseId' }],
+          responses: {
+            '201': successEnvelope({ type: 'object' }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/certificates/{certificateId}/download': {
+        get: {
+          tags: ['Certificates'],
+          summary: 'Download student completion certificate as PDF',
+          security: bearerAuth,
+          parameters: [
+            { name: 'certificateId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: {
+            '200': { description: 'PDF binary stream', content: { 'application/pdf': {} } },
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/public/certificates/verify/{code}': {
+        get: {
+          tags: ['Public'],
+          summary: 'Verify certificate authenticity by Certificate ID without exposing private student PII',
+          parameters: [
+            { name: 'code', in: 'path', required: true, schema: { type: 'string' } },
+          ],
+          responses: {
+            '200': successEnvelope({ type: 'object' }),
+            '400': errorResponses['400'],
+          },
+        },
+      },
+      '/api/admin/certificates': {
+        get: {
+          tags: ['Admin'],
+          summary: 'List and search all issued completion certificates',
+          security: bearerAuth,
+          parameters: [
+            { name: 'search', in: 'query', schema: { type: 'string' } },
+            { name: 'status', in: 'query', schema: { type: 'string', enum: ['all', 'active', 'revoked'] } },
+          ],
+          responses: {
+            '200': successEnvelope({ type: 'array', items: { type: 'object' } }),
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+          },
+        },
+      },
+      '/api/admin/certificates/{certificateId}/download': {
+        get: {
+          tags: ['Admin'],
+          summary: 'Download any issued certificate PDF (Admin/Super Admin)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'certificateId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
+          responses: {
+            '200': { description: 'PDF binary stream', content: { 'application/pdf': {} } },
+            '401': errorResponses['401'],
+            '403': errorResponses['403'],
+            '404': errorResponses['404'],
+          },
+        },
+      },
+      '/api/admin/certificates/{certificateId}/revoke': {
+        post: {
+          tags: ['Admin'],
+          summary: 'Revoke an issued certificate (Super Admin only)',
+          security: bearerAuth,
+          parameters: [
+            { name: 'certificateId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+          ],
           responses: {
             '200': successEnvelope({ type: 'object' }),
             '401': errorResponses['401'],

@@ -56,11 +56,14 @@ export interface CompleteLessonInput {
 
 export interface CompleteLessonResult {
   lesson_id: string;
+  video_completed: boolean;
+  assessment_required: boolean;
+  assessment_passed: boolean;
   completed: boolean;
   progress_percentage: number;
   watched_seconds: number;
-  completed_at: string;
-  course_completion: CompletionEvaluationResult;
+  completed_at: string | null;
+  course_completion: CompletionEvaluationResult | null;
 }
 
 export class ProgressService {
@@ -95,6 +98,19 @@ export class ProgressService {
       adminSupabase,
       studentId,
       lessonId,
+    );
+
+    if (context.lesson.duration_seconds <= 0) {
+      throw new AppError(
+        'This lesson video does not have a detected duration yet. Wait for Mux video processing to finish.',
+        'BAD_REQUEST',
+        400,
+      );
+    }
+
+    const requiredPercent = await this.resolveRequiredVideoPercent(
+      adminSupabase,
+      env,
     );
 
     const nowIso = this.nowProvider().toISOString();
@@ -157,7 +173,7 @@ export class ProgressService {
       watched_seconds: startingWatched,
       last_position_seconds: startingPosition,
       progress_percentage: progressPct,
-      required_completion_percentage: getMinCompletionPercent(env),
+      required_completion_percentage: requiredPercent,
     };
   }
 
@@ -279,6 +295,16 @@ export class ProgressService {
           watched_seconds: mergedWatched,
           last_position_seconds: nextPosition,
           progress_percentage: mergedPercentage,
+          video_completed:
+            context.progress?.video_completed ??
+            context.progress?.completed ??
+            false,
+          video_completed_at: context.progress?.video_completed_at ?? null,
+          assessment_passed:
+            context.progress?.assessment_passed ??
+            context.progress?.completed ??
+            false,
+          assessment_passed_at: context.progress?.assessment_passed_at ?? null,
           completed: context.progress?.completed ?? false,
           completed_at: context.progress?.completed_at ?? null,
           last_watched_at: nowIso,
@@ -295,7 +321,10 @@ export class ProgressService {
       );
     }
 
-    const requiredPercent = getMinCompletionPercent(env);
+    const requiredPercent = await this.resolveRequiredVideoPercent(
+      adminSupabase,
+      env,
+    );
 
     return {
       session_id: session.id,
@@ -344,7 +373,10 @@ export class ProgressService {
       input.lesson_id,
     );
 
-    const requiredPercent = getMinCompletionPercent(env);
+    const requiredPercent = await this.resolveRequiredVideoPercent(
+      adminSupabase,
+      env,
+    );
     const verifiedWatched = Math.min(
       context.lesson.duration_seconds,
       Math.max(
@@ -357,7 +389,10 @@ export class ProgressService {
       context.lesson.duration_seconds,
     );
 
-    if (!context.progress?.completed && verifiedPercentage < requiredPercent) {
+    const alreadyVideoCompleted = Boolean(
+      context.progress?.video_completed || context.progress?.completed,
+    );
+    if (!alreadyVideoCompleted && verifiedPercentage < requiredPercent) {
       throw new AppError(
         `At least ${requiredPercent}% of the lesson must be watched before completion`,
         'PROGRESS_THRESHOLD_NOT_MET',
@@ -372,7 +407,13 @@ export class ProgressService {
     }
 
     const nowIso = this.nowProvider().toISOString();
-    const completedAt = context.progress?.completed_at ?? nowIso;
+    const alreadyPassedAssessment = Boolean(
+      context.progress?.assessment_passed || context.progress?.completed,
+    );
+    const lessonFullyCompleted = alreadyPassedAssessment;
+    const completedAt = lessonFullyCompleted
+      ? (context.progress?.completed_at ?? nowIso)
+      : null;
 
     const { data: savedProgress, error: saveError } = await adminSupabase
       .from('lesson_progress')
@@ -383,20 +424,22 @@ export class ProgressService {
           watched_seconds: verifiedWatched,
           last_position_seconds: context.lesson.duration_seconds,
           progress_percentage: Math.max(verifiedPercentage, requiredPercent),
-          completed: true,
+          video_completed: true,
+          video_completed_at: context.progress?.video_completed_at ?? nowIso,
+          assessment_passed: alreadyPassedAssessment,
+          assessment_passed_at: context.progress?.assessment_passed_at ?? null,
+          completed: lessonFullyCompleted,
           last_watched_at: nowIso,
           completed_at: completedAt,
         },
         { onConflict: 'student_id,lesson_id' },
       )
-      .select(
-        'id, student_id, lesson_id, progress_percentage, watched_seconds, last_position_seconds, completed, last_watched_at, completed_at',
-      )
+      .select('*')
       .single<LessonProgress>();
 
     if (saveError || !savedProgress) {
       throw new AppError(
-        'Failed to mark lesson completed',
+        'Failed to save lesson video completion',
         'INTERNAL_ERROR',
         500,
         saveError?.message,
@@ -412,21 +455,48 @@ export class ProgressService {
       })
       .eq('id', session.id);
 
-    const courseCompletion = await this.completionService.evaluateAndCompleteCourse(
-      adminSupabase,
-      env,
-      studentId,
-      context.lesson.course_id,
-    );
+    const courseCompletion = lessonFullyCompleted
+      ? await this.completionService.evaluateAndCompleteCourse(
+          adminSupabase,
+          env,
+          studentId,
+          context.lesson.course_id,
+        )
+      : null;
 
     return {
       lesson_id: input.lesson_id,
-      completed: true,
+      video_completed: true,
+      assessment_required: true,
+      assessment_passed: alreadyPassedAssessment,
+      completed: lessonFullyCompleted,
       progress_percentage: Number(savedProgress.progress_percentage),
       watched_seconds: savedProgress.watched_seconds,
       completed_at: savedProgress.completed_at ?? completedAt,
       course_completion: courseCompletion,
     };
+  }
+
+  private async resolveRequiredVideoPercent(
+    adminSupabase: SupabaseClient,
+    env: Env,
+  ): Promise<number> {
+    const { data, error } = await adminSupabase
+      .from('assessment_settings')
+      .select('required_video_completion_percent')
+      .eq('id', 1)
+      .maybeSingle<{ required_video_completion_percent?: number }>();
+
+    if (
+      !error &&
+      typeof data?.required_video_completion_percent === 'number' &&
+      data.required_video_completion_percent >= 1 &&
+      data.required_video_completion_percent <= 100
+    ) {
+      return data.required_video_completion_percent;
+    }
+
+    return getMinCompletionPercent(env);
   }
 
   private async verifyActiveSession(

@@ -7,8 +7,16 @@ import {
 import { corsMiddleware } from './middleware/cors';
 import { errorHandler } from './middleware/error-handler';
 import { createAuthMiddleware } from './middleware/auth';
-import { adminMiddleware } from './middleware/admin';
+import {
+  adminMiddleware,
+  requireApprovedAccount,
+  studentMiddleware,
+} from './middleware/admin';
 import { AuthService } from './services/auth.service';
+import { AccountApprovalService } from './services/account-approval.service';
+import { CertificateService } from './services/certificate.service';
+import { AssessmentService } from './services/assessment.service';
+import { StudentManagementService } from './services/student-management.service';
 import { CourseService } from './services/course.service';
 import { LessonService } from './services/lesson.service';
 import { VideoService } from './services/video.service';
@@ -23,6 +31,8 @@ import { createCourseRoutes } from './routes/course.routes';
 import { createLessonRoutes } from './routes/lesson.routes';
 import { createProgressRoutes } from './routes/progress.routes';
 import { createTelegramRoutes } from './routes/telegram.routes';
+import { createCertificateRoutes } from './routes/certificate.routes';
+import { createAssessmentRoutes } from './routes/assessment.routes';
 import { createWebhookRoutes } from './routes/webhook.routes';
 import { createAdminRoutes } from './routes/admin.routes';
 import { createSetupRoutes } from './routes/setup.routes';
@@ -39,6 +49,10 @@ export interface AppDependencies {
   completionService?: CompletionService;
   progressService?: ProgressService;
   bootstrapService?: BootstrapService;
+  accountApprovalService?: AccountApprovalService;
+  certificateService?: CertificateService;
+  studentManagementService?: StudentManagementService;
+  assessmentService?: AssessmentService;
 }
 
 export function createApp(deps: AppDependencies = {}) {
@@ -48,11 +62,21 @@ export function createApp(deps: AppDependencies = {}) {
   const lessonService = deps.lessonService ?? new LessonService();
   const videoService = deps.videoService ?? new VideoService();
   const telegramService = deps.telegramService ?? new TelegramService();
+  const certificateService =
+    deps.certificateService ?? new CertificateService();
   const completionService =
-    deps.completionService ?? new CompletionService(telegramService);
+    deps.completionService ??
+    new CompletionService(telegramService, () => new Date(), certificateService);
   const progressService =
     deps.progressService ?? new ProgressService(lessonService, completionService);
   const bootstrapService = deps.bootstrapService ?? new BootstrapService();
+  const accountApprovalService =
+    deps.accountApprovalService ?? new AccountApprovalService();
+  const studentManagementService =
+    deps.studentManagementService ?? new StudentManagementService();
+  const assessmentService =
+    deps.assessmentService ??
+    new AssessmentService(lessonService, completionService);
 
   const authMiddleware = createAuthMiddleware(supabaseFactory, authService);
 
@@ -76,8 +100,11 @@ export function createApp(deps: AppDependencies = {}) {
   // Public health & Supabase connectivity endpoints
   app.route('/api/health', createHealthRoutes(supabaseFactory));
 
-  // Public read-only course overview for Landing Page
-  app.route('/api/public', createPublicCourseRoutes(supabaseFactory));
+  // Public read-only course overview & privacy-safe certificate verification
+  app.route(
+    '/api/public',
+    createPublicCourseRoutes(supabaseFactory, certificateService),
+  );
 
   // One-time Super Admin bootstrap endpoint (guarded by SUPER_ADMIN_SETUP_SECRET)
   app.route('/api/setup', createSetupRoutes(supabaseFactory, bootstrapService));
@@ -88,32 +115,47 @@ export function createApp(deps: AppDependencies = {}) {
     createWebhookRoutes(supabaseFactory, telegramService, videoService),
   );
 
-  // Protected Student & Shared Authenticated APIs
+  // Protected Shared Profile API (accessible to any authenticated role; role field immutable)
   app.use('/api/profile', authMiddleware);
   app.use('/api/profile/*', authMiddleware);
   app.route('/api/profile', createProfileRoutes(authService));
 
-  app.use('/api/courses', authMiddleware);
-  app.use('/api/courses/*', authMiddleware);
+  // Strictly Student-Only Portal APIs (verified + approved student accounts only)
+  app.use('/api/courses', authMiddleware, requireApprovedAccount, studentMiddleware);
+  app.use('/api/courses/*', authMiddleware, requireApprovedAccount, studentMiddleware);
   app.route(
     '/api/courses',
     createCourseRoutes(supabaseFactory, courseService, lessonService),
   );
 
-  app.use('/api/lessons/*', authMiddleware);
+  app.use('/api/lessons/*', authMiddleware, requireApprovedAccount, studentMiddleware);
   app.route(
     '/api/lessons',
     createLessonRoutes(supabaseFactory, lessonService, videoService),
   );
 
-  app.use('/api/progress/*', authMiddleware);
+  app.use('/api/progress/*', authMiddleware, requireApprovedAccount, studentMiddleware);
   app.route('/api/progress', createProgressRoutes(supabaseFactory, progressService));
 
-  app.use('/api/telegram/*', authMiddleware);
+  app.use('/api/telegram/*', authMiddleware, requireApprovedAccount, studentMiddleware);
   app.route('/api/telegram', createTelegramRoutes(supabaseFactory, telegramService));
 
-  // Protected Administrator APIs
+  app.use('/api/certificates', authMiddleware, requireApprovedAccount, studentMiddleware);
+  app.use('/api/certificates/*', authMiddleware, requireApprovedAccount, studentMiddleware);
+  app.route(
+    '/api/certificates',
+    createCertificateRoutes(supabaseFactory, certificateService),
+  );
+
+  app.use('/api/assessments/*', authMiddleware, requireApprovedAccount, studentMiddleware);
+  app.route(
+    '/api/assessments',
+    createAssessmentRoutes(supabaseFactory, assessmentService),
+  );
+
+  // Protected Administrator APIs (verified + approved admin/super_admin accounts only)
   app.use('/api/admin/*', authMiddleware);
+  app.use('/api/admin/*', requireApprovedAccount);
   app.use('/api/admin/*', adminMiddleware);
   app.route(
     '/api/admin',
@@ -122,6 +164,10 @@ export function createApp(deps: AppDependencies = {}) {
       lessonService,
       videoService,
       telegramService,
+      accountApprovalService,
+      studentManagementService,
+      certificateService,
+      assessmentService,
     }),
   );
 

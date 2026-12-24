@@ -54,7 +54,7 @@ export const createLessonSchema = z
     module_id: uuidSchema.nullable().optional(),
     title: z.string().trim().min(3, 'Lesson title must be at least 3 characters').max(200),
     description: z.string().trim().max(5000).default(''),
-    duration_seconds: z.number().int().min(1, 'Duration must be at least 1 second').max(43200),
+    duration_seconds: z.number().int().min(0).max(43200).optional().default(0),
     sequence_number: z.number().int().min(1, 'Sequence number must be a positive integer'),
     published: z.boolean().optional().default(false),
   })
@@ -65,7 +65,7 @@ export const updateLessonSchema = z
     module_id: uuidSchema.nullable().optional(),
     title: z.string().trim().min(3).max(200).optional(),
     description: z.string().trim().max(5000).optional(),
-    duration_seconds: z.number().int().min(1).max(43200).optional(),
+    duration_seconds: z.number().int().min(0).max(43200).optional(),
     sequence_number: z.number().int().min(1).optional(),
     published: z.boolean().optional(),
   })

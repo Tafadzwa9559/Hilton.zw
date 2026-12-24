@@ -1,12 +1,19 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Award,
+  BookOpen,
   CheckCircle2,
+  Clock,
+  Download,
   ExternalLink,
+  Eye,
+  GraduationCap,
   Lock,
   Mail,
   MessageSquare,
   RefreshCw,
+  ShieldCheck,
   ShieldOff,
   User,
 } from 'lucide-react';
@@ -22,11 +29,13 @@ import {
   LoadingPanel,
   StatusAlert,
 } from '../../components/common/StateBanner';
+import { CertificatePreviewModal } from '../../components/certificates/CertificatePreviewModal';
 import { FOREX_MEDIA } from '../../assets';
 import { useAuth } from '../../context/AuthContext';
-import { courseApi, telegramApi } from '../../services/api';
+import { certificateApi, courseApi, telegramApi } from '../../services/api';
 import { ApiClientError } from '../../lib/apiClient';
 import type {
+  ApiCertificate,
   ApiCourse,
   ApiCourseProgressSummary,
   ApiStudentLesson,
@@ -34,8 +43,10 @@ import type {
 } from '../../types/api';
 import {
   buildPersonalizedGreeting,
+  calculateProgress,
   formatDate,
 } from '../../utils/format';
+import { triggerBlobDownload } from '../../utils/download';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 
 export function StudentDashboardPage() {
@@ -51,6 +62,7 @@ export function StudentDashboardPage() {
   const [progress, setProgress] = useState<ApiCourseProgressSummary | null>(null);
   const [lessons, setLessons] = useState<ApiStudentLesson[]>([]);
   const [telegram, setTelegram] = useState<ApiTelegramAccess | null>(null);
+  const [certificates, setCertificates] = useState<ApiCertificate[]>([]);
 
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -60,12 +72,25 @@ export function StudentDashboardPage() {
     text: string;
   } | null>(null);
 
+  const [previewCert, setPreviewCert] = useState<ApiCertificate | null>(null);
+  const [downloadingCertId, setDownloadingCertId] = useState<string | null>(null);
+  const [isIssuingCert, setIsIssuingCert] = useState(false);
+  const [certNotice, setCertNotice] = useState<{
+    tone: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   const loadDashboard = useCallback(async () => {
     setIsLoading(true);
     setError(null);
 
     try {
-      const courses = await courseApi.listCourses();
+      const [courses, earnedCertificates] = await Promise.all([
+        courseApi.listCourses(),
+        certificateApi.listMine().catch(() => [] as ApiCertificate[]),
+      ]);
+
+      setCertificates(earnedCertificates);
       const primary = courses[0] ?? null;
 
       if (!primary) {
@@ -78,14 +103,11 @@ export function StudentDashboardPage() {
 
       setCourse(primary);
 
-      // Ensure student is enrolled in the single Forex course when API server is running.
       const existingEnrollment = await courseApi.getEnrollment(primary.id);
       if (!existingEnrollment) {
         try {
           await courseApi.enroll(primary.id);
         } catch (enrollErr) {
-          // If the backend Worker isn't running locally yet, still render the
-          // student's real course & progress read from Supabase via RLS.
           if (
             !(enrollErr instanceof ApiClientError && enrollErr.code === 'NETWORK_ERROR')
           ) {
@@ -143,6 +165,55 @@ export function StudentDashboardPage() {
     }
   };
 
+  const handleDownloadCertificate = async (cert: ApiCertificate) => {
+    setDownloadingCertId(cert.id);
+    setCertNotice(null);
+    try {
+      const { blob, filename } = await certificateApi.downloadPdf(
+        cert.id,
+        cert.certificate_code,
+      );
+      triggerBlobDownload(blob, filename);
+    } catch (err) {
+      setCertNotice({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to download your PDF certificate right now.',
+      });
+    } finally {
+      setDownloadingCertId(null);
+    }
+  };
+
+  const handleClaimCertificate = async () => {
+    if (!course) return;
+    setIsIssuingCert(true);
+    setCertNotice(null);
+    try {
+      const issued = await certificateApi.issueForCourse(course.id);
+      setCertificates((prev) => {
+        const exists = prev.some((c) => c.id === issued.id);
+        return exists ? prev : [issued, ...prev];
+      });
+      setCertNotice({
+        tone: 'success',
+        text: `Certificate ${issued.certificate_code} is ready for preview and download.`,
+      });
+    } catch (err) {
+      setCertNotice({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to generate certificate right now.',
+      });
+    } finally {
+      setIsIssuingCert(false);
+    }
+  };
+
   const profilePending = isAuthLoading || isProfileLoading;
   const cleanFullName =
     profile?.full_name?.trim() && !profile.full_name.includes('@')
@@ -155,8 +226,13 @@ export function StudentDashboardPage() {
   const totalLessons = progress?.total_lessons ?? lessons.length;
   const completedLessons = progress?.completed_lessons ?? 0;
   const remainingLessons = Math.max(0, totalLessons - completedLessons);
+  const progressPercent = calculateProgress(completedLessons, totalLessons);
   const nextLesson = lessons.find((l) => l.status === 'unlocked');
   const isCourseCompleted = Boolean(progress?.course_completed);
+  const activeCertificates = certificates.filter((c) => c.status === 'active');
+  const hasCourseCert = course
+    ? activeCertificates.some((c) => c.course_id === course.id)
+    : false;
 
   const telegramStatus = telegram?.invitation_status ?? 'locked';
 
@@ -174,10 +250,10 @@ export function StudentDashboardPage() {
             greetingTitle
           )
         }
-        description="Continue your structured Forex trading course at your own pace."
+        description="Track your Forex trading curriculum, resume your latest lesson, and download earned certificates."
       />
 
-      {/* Student Profile Summary */}
+      {/* Student Profile & Account Status Banner */}
       <Card padding="md">
         <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-3.5 sm:gap-4 min-w-0">
@@ -194,7 +270,10 @@ export function StudentDashboardPage() {
                     {displayName}
                   </h2>
                 )}
-                <Badge tone="success">Active</Badge>
+                <Badge tone="success">
+                  <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                  Approved Account
+                </Badge>
               </div>
               <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs sm:text-sm text-[#64748B]">
                 <span className="inline-flex items-center gap-1.5 min-w-0 max-w-full">
@@ -215,13 +294,13 @@ export function StudentDashboardPage() {
             to="/profile"
             className="inline-flex min-h-[40px] items-center text-sm font-medium text-[#2563EB] hover:text-[#1E40AF] transition-colors shrink-0"
           >
-            View profile
+            Manage profile
           </Link>
         </div>
       </Card>
 
       {isLoading ? (
-        <LoadingPanel message="Loading your Forex course progress..." />
+        <LoadingPanel message="Loading your Forex course progress and certificates..." />
       ) : error ? (
         <ErrorState
           title="Could not load dashboard"
@@ -230,36 +309,265 @@ export function StudentDashboardPage() {
         />
       ) : !course ? (
         <EmptyState
-          title="No published course available yet"
+          title="Your course is being prepared"
           description="Your Forex trading course will appear here as soon as an administrator publishes it."
         />
       ) : (
         <>
-          {/* Single Forex Course Card */}
-          <CourseCard
-            title={course.title}
-            description={course.description}
-            imageUrl={course.thumbnail_url || FOREX_MEDIA.courseCover.url}
-            imageFallbackUrl={FOREX_MEDIA.courseCover.fallbackUrl}
-            imageAlt={FOREX_MEDIA.courseCover.alt}
-            completedLessons={completedLessons}
-            totalLessons={totalLessons}
-            currentLessonTitle={
-              isCourseCompleted
-                ? 'All lessons completed'
-                : nextLesson
-                  ? `Lesson ${nextLesson.sequence_number}: ${nextLesson.title}`
-                  : undefined
-            }
-            actionTo="/learn"
-            actionLabel={
-              isCourseCompleted
-                ? 'Review Course'
-                : completedLessons > 0
-                  ? 'Continue Learning'
-                  : 'Start First Lesson'
-            }
-          />
+          {/* 4-Card Learning KPI Overview */}
+          <section aria-label="Learning progress summary">
+            <div className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+              {[
+                {
+                  label: 'Overall Progress',
+                  value: `${progressPercent}%`,
+                  detail: isCourseCompleted ? 'Course completed' : 'In progress',
+                  icon: GraduationCap,
+                  accent: 'bg-[#EFF6FF] text-[#2563EB]',
+                },
+                {
+                  label: 'Lessons Completed',
+                  value: String(completedLessons),
+                  detail: `of ${totalLessons} total lessons`,
+                  icon: CheckCircle2,
+                  accent: 'bg-green-50 text-[#16A34A]',
+                },
+                {
+                  label: 'Lessons Remaining',
+                  value: String(remainingLessons),
+                  detail:
+                    remainingLessons === 0
+                      ? 'All curriculum complete'
+                      : 'Unlocked sequentially',
+                  icon: Clock,
+                  accent: 'bg-slate-100 text-[#10243A]',
+                },
+                {
+                  label: 'Certificates Earned',
+                  value: String(activeCertificates.length),
+                  detail:
+                    activeCertificates.length > 0
+                      ? 'Verified PDF ready'
+                      : 'Complete course to earn',
+                  icon: Award,
+                  accent: 'bg-amber-50 text-amber-700',
+                },
+              ].map((stat) => {
+                const Icon = stat.icon;
+                return (
+                  <Card key={stat.label} padding="md" className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs sm:text-sm font-medium text-[#64748B]">
+                        {stat.label}
+                      </p>
+                      <span
+                        className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${stat.accent}`}
+                        aria-hidden="true"
+                      >
+                        <Icon className="h-4 w-4" />
+                      </span>
+                    </div>
+                    <div>
+                      <p className="text-2xl sm:text-3xl font-bold tracking-tight text-[#10243A] tabular-nums">
+                        {stat.value}
+                      </p>
+                      <p className="mt-0.5 text-xs text-[#64748B]">
+                        {stat.detail}
+                      </p>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          </section>
+
+          {/* Continue Learning Course Card */}
+          <section aria-labelledby="continue-learning-heading" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2
+                id="continue-learning-heading"
+                className="text-base font-semibold text-[#10243A]"
+              >
+                {isCourseCompleted ? 'Completed Course' : 'Continue Learning'}
+              </h2>
+              <Badge tone={isCourseCompleted ? 'success' : 'primary'}>
+                <BookOpen className="h-3 w-3" aria-hidden="true" />
+                {isCourseCompleted ? 'Completed' : 'Enrolled'}
+              </Badge>
+            </div>
+
+            <CourseCard
+              title={course.title}
+              description={course.description}
+              imageUrl={course.thumbnail_url || FOREX_MEDIA.courseCover.url}
+              imageFallbackUrl={FOREX_MEDIA.courseCover.fallbackUrl}
+              imageAlt={FOREX_MEDIA.courseCover.alt}
+              completedLessons={completedLessons}
+              totalLessons={totalLessons}
+              currentLessonTitle={
+                isCourseCompleted
+                  ? 'All lessons completed'
+                  : nextLesson
+                    ? `Lesson ${nextLesson.sequence_number}: ${nextLesson.title}`
+                    : undefined
+              }
+              actionTo="/learn"
+              actionLabel={
+                isCourseCompleted
+                  ? 'Review Course'
+                  : completedLessons > 0
+                    ? 'Continue Learning'
+                    : 'Start First Lesson'
+              }
+            />
+          </section>
+
+          {/* My Certificates Section */}
+          <section aria-labelledby="my-certificates-heading" className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2
+                  id="my-certificates-heading"
+                  className="text-base font-semibold text-[#10243A]"
+                >
+                  My Certificates
+                </h2>
+                <p className="text-xs text-[#64748B]">
+                  Official Hilton.zw completion credentials automatically issued after finishing all required lessons
+                </p>
+              </div>
+              <Link
+                to="/certificates"
+                className="text-xs font-semibold text-[#2563EB] hover:text-[#1E40AF]"
+              >
+                View all certificates
+              </Link>
+            </div>
+
+            {certNotice && (
+              <StatusAlert tone={certNotice.tone} message={certNotice.text} />
+            )}
+
+            {activeCertificates.length > 0 ? (
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                {activeCertificates.map((cert) => (
+                  <Card
+                    key={cert.id}
+                    padding="md"
+                    className="flex flex-col justify-between gap-4 border-[#BFDBFE]/80 bg-white"
+                  >
+                    <div className="space-y-2.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <span
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#EFF6FF] text-[#2563EB]"
+                          aria-hidden="true"
+                        >
+                          <Award className="h-5 w-5" />
+                        </span>
+                        <Badge tone="success">Verified</Badge>
+                      </div>
+                      <div>
+                        <h3 className="text-sm sm:text-base font-semibold text-[#10243A]">
+                          {cert.course_title}
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[#64748B]">
+                          Awarded to{' '}
+                          <span className="font-medium text-[#0F172A]">
+                            {cert.student_full_name}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 rounded-lg bg-[#F8FAFC] p-2.5 text-xs">
+                        <div>
+                          <p className="text-[#64748B]">Certificate ID</p>
+                          <p className="mt-0.5 font-mono font-semibold text-[#1E40AF] break-all">
+                            {cert.certificate_code}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[#64748B]">Issued Date</p>
+                          <p className="mt-0.5 font-medium text-[#10243A]">
+                            {formatDate(cert.issued_at)}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setPreviewCert(cert)}
+                        className="flex-1 sm:flex-none"
+                      >
+                        <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                        Preview
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        isLoading={downloadingCertId === cert.id}
+                        onClick={() => void handleDownloadCertificate(cert)}
+                        className="flex-1 sm:flex-none"
+                      >
+                        <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                        Download PDF
+                      </Button>
+                    </div>
+                  </Card>
+                ))}
+              </div>
+            ) : isCourseCompleted && !hasCourseCert ? (
+              <Card padding="md" className="bg-[#EFF6FF]/60 border-[#BFDBFE]">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-semibold text-[#10243A]">
+                      Course Completed — Certificate Eligible
+                    </h3>
+                    <p className="text-xs text-[#64748B]">
+                      All required lessons are verified complete. Generate your official Hilton.zw PDF certificate now.
+                    </p>
+                  </div>
+                  <Button
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    isLoading={isIssuingCert}
+                    onClick={() => void handleClaimCertificate()}
+                    className="w-full sm:w-auto shrink-0"
+                  >
+                    <Award className="h-4 w-4" aria-hidden="true" />
+                    Generate Certificate
+                  </Button>
+                </div>
+              </Card>
+            ) : (
+              <Card padding="md">
+                <div className="flex items-start gap-3.5">
+                  <span
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#E2E8F0] bg-[#F8FAFC] text-[#64748B]"
+                    aria-hidden="true"
+                  >
+                    <Award className="h-5 w-5" />
+                  </span>
+                  <div className="space-y-1">
+                    <p className="text-sm font-semibold text-[#10243A]">
+                      No certificates earned yet
+                    </p>
+                    <p className="text-xs leading-relaxed text-[#64748B]">
+                      Complete all {totalLessons} required lessons in{' '}
+                      <span className="font-medium text-[#0F172A]">
+                        {course.title}
+                      </span>{' '}
+                      to automatically unlock your official PDF completion certificate.
+                    </p>
+                  </div>
+                </div>
+              </Card>
+            )}
+          </section>
 
           {/* Private Telegram Community Access Status */}
           <Card padding="md" className="bg-white space-y-4">
@@ -405,6 +713,15 @@ export function StudentDashboardPage() {
           </Card>
         </>
       )}
+
+      <CertificatePreviewModal
+        certificate={previewCert}
+        onClose={() => setPreviewCert(null)}
+        onDownload={handleDownloadCertificate}
+        isDownloading={
+          Boolean(previewCert) && downloadingCertId === previewCert?.id
+        }
+      />
     </div>
   );
 }

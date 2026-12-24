@@ -1,12 +1,14 @@
-import { Link, Outlet, useNavigate } from 'react-router-dom';
+import { Outlet, useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft,
+  Award,
   BarChart3,
   BookOpen,
+  ClipboardCheck,
   LayoutDashboard,
   LogOut,
   Menu,
   ShieldCheck,
+  UserCheck,
   Users,
 } from 'lucide-react';
 import {
@@ -17,13 +19,14 @@ import {
 import { BrandLogo } from '../components/common/BrandLogo';
 import { Badge } from '../components/ui/Badge';
 import { useAuth } from '../context/AuthContext';
+import { isSuperAdminRole } from '../types/api';
 import {
   useCollapsibleSidebar,
   useMobileMenu,
 } from '../hooks/useMobileMenu';
 import { cn } from '../utils/cn';
 
-const ADMIN_NAV_ITEMS: SidebarNavItem[] = [
+const BASE_ADMIN_NAV_ITEMS: SidebarNavItem[] = [
   {
     label: 'Overview',
     shortLabel: 'Overview',
@@ -44,6 +47,18 @@ const ADMIN_NAV_ITEMS: SidebarNavItem[] = [
     icon: BookOpen,
   },
   {
+    label: 'Lesson Assessments',
+    shortLabel: 'Quizzes',
+    to: '/admin/assessments',
+    icon: ClipboardCheck,
+  },
+  {
+    label: 'Certificates',
+    shortLabel: 'Certs',
+    to: '/admin/certificates',
+    icon: Award,
+  },
+  {
     label: 'Progress & Telegram',
     shortLabel: 'Progress',
     to: '/admin/progress',
@@ -51,11 +66,26 @@ const ADMIN_NAV_ITEMS: SidebarNavItem[] = [
   },
 ];
 
+const SUPER_ADMIN_ACCOUNTS_NAV_ITEM: SidebarNavItem = {
+  label: 'Account Approvals',
+  shortLabel: 'Approvals',
+  to: '/admin/accounts',
+  icon: UserCheck,
+};
+
 export function AdminLayout() {
   const { isOpen, open, close } = useMobileMenu();
   const { collapsed, toggleCollapsed } = useCollapsibleSidebar();
   const { profile, signOut } = useAuth();
   const navigate = useNavigate();
+
+  const navItems = isSuperAdminRole(profile?.role)
+    ? [
+        BASE_ADMIN_NAV_ITEMS[0],
+        SUPER_ADMIN_ACCOUNTS_NAV_ITEM,
+        ...BASE_ADMIN_NAV_ITEMS.slice(1),
+      ]
+    : BASE_ADMIN_NAV_ITEMS;
 
   const handleSignOut = async () => {
     close();
@@ -82,15 +112,6 @@ export function AdminLayout() {
         </div>
       </div>
 
-      <Link
-        to="/dashboard"
-        onClick={close}
-        className="flex min-h-[40px] items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-[#64748B] hover:bg-[#F8FAFC] hover:text-[#0F172A] transition-colors"
-      >
-        <ArrowLeft className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-        Switch to Student View
-      </Link>
-
       <button
         type="button"
         onClick={() => void handleSignOut()}
@@ -111,15 +132,6 @@ export function AdminLayout() {
         <ShieldCheck className="h-4 w-4" aria-hidden="true" />
       </div>
 
-      <Link
-        to="/dashboard"
-        title="Switch to Student View"
-        aria-label="Switch to Student View"
-        className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-[#64748B] hover:bg-[#F8FAFC] hover:text-[#0F172A] transition-colors"
-      >
-        <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-      </Link>
-
       <button
         type="button"
         onClick={() => void handleSignOut()}
@@ -135,7 +147,7 @@ export function AdminLayout() {
   return (
     <div className="min-h-dvh bg-[#F8FAFC] overflow-x-clip">
       <Sidebar
-        items={ADMIN_NAV_ITEMS}
+        items={navItems}
         sectionLabel="Administration"
         logoTo="/admin"
         footer={sidebarFooter}
@@ -178,7 +190,7 @@ export function AdminLayout() {
       </div>
 
       <MobileBottomNav
-        items={ADMIN_NAV_ITEMS}
+        items={navItems}
         ariaLabel="Admin quick navigation"
       />
     </div>

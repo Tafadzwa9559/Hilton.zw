@@ -2,15 +2,18 @@ import { Hono } from 'hono';
 import type { AppBindings } from '../types/env';
 import type { SupabaseClientFactory } from '../config/supabase';
 import type { Course, Lesson } from '../types';
+import { CertificateService } from '../services/certificate.service';
 import { AppError } from '../utils/errors';
 import { ok } from '../utils/response';
 
 /**
- * Public read-only course catalog endpoint for the unauthenticated Landing Page.
- * Exposes ONLY published course title, description, thumbnail_url, and lesson outline
- * (id, title, sequence_number, duration_seconds). Never exposes video_id or student data.
+ * Public read-only endpoints for the unauthenticated Landing Page &
+ * privacy-safe certificate authenticity verification.
  */
-export function createPublicCourseRoutes(supabaseFactory: SupabaseClientFactory) {
+export function createPublicCourseRoutes(
+  supabaseFactory: SupabaseClientFactory,
+  certificateService: CertificateService = new CertificateService(),
+) {
   const router = new Hono<AppBindings>();
 
   router.get('/course', async (c) => {
@@ -72,6 +75,28 @@ export function createPublicCourseRoutes(supabaseFactory: SupabaseClientFactory)
         lessons: outline,
       },
       'Public course overview retrieved successfully',
+    );
+  });
+
+  /**
+   * Public certificate authenticity verification endpoint.
+   * Validates a Certificate ID without exposing private student information.
+   */
+  router.get('/certificates/verify/:code', async (c) => {
+    const code = c.req.param('code');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const result = await certificateService.verifyCertificateByCode(
+      adminSupabase,
+      code,
+    );
+    return ok(
+      c,
+      result,
+      result.valid
+        ? 'Certificate verified successfully'
+        : result.status === 'revoked'
+          ? 'Certificate has been revoked'
+          : 'Certificate ID not found',
     );
   });
 

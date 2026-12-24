@@ -290,7 +290,7 @@ describe('Sequential Lesson Unlocking & Progress Validation', () => {
     expect(hb3Body.data.watched_seconds).toBe(95);
     expect(hb3Body.data.eligible_for_completion).toBe(true);
 
-    // 6. Now complete Lesson 1 -> succeeds and unlocks Lesson 2!
+    // 6. Complete Lesson 1 video (>= 90%) -> marks video_completed, but Lesson 2 stays LOCKED until compulsory 10-question assessment is passed!
     const completeRes = await app.request(
       '/api/progress/complete',
       {
@@ -309,10 +309,58 @@ describe('Sequential Lesson Unlocking & Progress Validation', () => {
     );
     expect(completeRes.status).toBe(200);
     const completeBody = (await completeRes.json()) as {
-      data: { completed: boolean; course_completion: { course_completed: boolean } };
+      data: { video_completed: boolean; assessment_required: boolean; completed: boolean };
     };
-    expect(completeBody.data.completed).toBe(true);
-    expect(completeBody.data.course_completion.course_completed).toBe(false);
+    expect(completeBody.data.video_completed).toBe(true);
+    expect(completeBody.data.assessment_required).toBe(true);
+    expect(completeBody.data.completed).toBe(false);
+
+    // Lesson 2 is STILL LOCKED before passing Lesson 1's assessment
+    const lockedBeforeQuiz = await app.request(
+      `/api/lessons/${IDS.lesson2}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${STUDENT_TOKEN}` },
+      },
+      env,
+    );
+    expect(lockedBeforeQuiz.status).toBe(403);
+
+    // 7. Start and pass Lesson 1's 10-question assessment (100%) -> unlocks Lesson 2!
+    const startQuiz = await app.request(
+      `/api/assessments/lessons/${IDS.lesson1}/start`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${STUDENT_TOKEN}` },
+      },
+      env,
+    );
+    expect(startQuiz.status).toBe(201);
+    const startedQuiz = (await startQuiz.json()) as {
+      data: {
+        attempt_id: string;
+        questions: Array<{ id: string; options: Array<{ id: string; option_label: string }> }>;
+      };
+    };
+
+    const submitQuiz = await app.request(
+      `/api/assessments/attempts/${startedQuiz.data.attempt_id}/submit`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${STUDENT_TOKEN}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          answers: startedQuiz.data.questions.map((q) => ({
+            question_id: q.id,
+            selected_option_id: q.options.find((o) => o.option_label === 'B')!.id,
+          })),
+        }),
+      },
+      env,
+    );
+    expect(submitQuiz.status).toBe(200);
 
     // Lesson 2 is now unlocked, Lesson 3 still locked
     const lesson2Res = await app.request(

@@ -16,15 +16,14 @@ export const LESSON_SELECT_COLUMNS =
 export const MODULE_SELECT_COLUMNS =
   'id, course_id, title, description, sequence_number, created_at, updated_at';
 
-export const PROGRESS_SELECT_COLUMNS =
-  'id, student_id, lesson_id, progress_percentage, watched_seconds, last_position_seconds, completed, last_watched_at, completed_at';
+export const PROGRESS_SELECT_COLUMNS = '*';
 
 export interface CreateLessonInput {
   course_id: string;
   module_id?: string | null;
   title: string;
   description: string;
-  duration_seconds: number;
+  duration_seconds?: number;
   sequence_number: number;
   published?: boolean;
 }
@@ -110,6 +109,8 @@ export function computeSequentialLessonStates(
       progress_percentage: Number(progress?.progress_percentage ?? 0),
       watched_seconds: progress?.watched_seconds ?? 0,
       last_position_seconds: progress?.last_position_seconds ?? 0,
+      video_completed: Boolean(progress?.video_completed || isCompleted),
+      assessment_passed: Boolean(progress?.assessment_passed || isCompleted),
       completed: isCompleted,
       completed_at: progress?.completed_at ?? null,
     };
@@ -485,7 +486,7 @@ export class LessonService {
         module_id: input.module_id ?? null,
         title: input.title,
         description: input.description,
-        duration_seconds: input.duration_seconds,
+        duration_seconds: input.duration_seconds ?? 0,
         sequence_number: input.sequence_number,
         published: input.published ?? false,
         video_status: 'none',

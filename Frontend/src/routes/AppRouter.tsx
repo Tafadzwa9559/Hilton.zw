@@ -7,21 +7,28 @@ import {
   AdminRoute,
   GuestRoute,
   ProtectedRoute,
+  SuperAdminRoute,
 } from '../components/auth/RouteGuards';
 import { LandingPage } from '../pages/public/LandingPage';
+import { VerifyCertificatePage } from '../pages/public/VerifyCertificatePage';
 import { NotFoundPage } from '../pages/public/NotFoundPage';
 import { RegisterPage } from '../pages/auth/RegisterPage';
 import { LoginPage } from '../pages/auth/LoginPage';
 import { AdminLoginPage } from '../pages/auth/AdminLoginPage';
+import { PendingApprovalPage } from '../pages/auth/PendingApprovalPage';
 import { ResetPasswordPage } from '../pages/auth/ResetPasswordPage';
 import { SuperAdminSetupPage } from '../pages/auth/SuperAdminSetupPage';
 import { StudentDashboardPage } from '../pages/student/StudentDashboardPage';
 import { CourseLearningPage } from '../pages/student/CourseLearningPage';
+import { StudentCertificatesPage } from '../pages/student/StudentCertificatesPage';
 import { StudentProfilePage } from '../pages/student/StudentProfilePage';
 import { AdminDashboardPage } from '../pages/admin/AdminDashboardPage';
+import { AdminAccountsPage } from '../pages/admin/AdminAccountsPage';
 import { AdminStudentsPage } from '../pages/admin/AdminStudentsPage';
 import { AdminCoursesPage } from '../pages/admin/AdminCoursesPage';
+import { AdminAssessmentsPage } from '../pages/admin/AdminAssessmentsPage';
 import { AdminProgressPage } from '../pages/admin/AdminProgressPage';
+import { AdminCertificatesPage } from '../pages/admin/AdminCertificatesPage';
 
 function ScrollToTop() {
   const { pathname, hash } = useLocation();
@@ -60,6 +67,9 @@ export function AppRouter() {
             }
           />
           <Route path="/admin/login" element={<AdminLoginPage />} />
+          <Route path="/pending-approval" element={<PendingApprovalPage />} />
+          <Route path="/verify" element={<VerifyCertificatePage />} />
+          <Route path="/verify/:code" element={<VerifyCertificatePage />} />
           <Route path="/reset-password" element={<ResetPasswordPage />} />
           <Route path="/setup/super-admin" element={<SuperAdminSetupPage />} />
           <Route path="*" element={<NotFoundPage />} />
@@ -75,6 +85,7 @@ export function AppRouter() {
         >
           <Route path="/dashboard" element={<StudentDashboardPage />} />
           <Route path="/learn" element={<CourseLearningPage />} />
+          <Route path="/certificates" element={<StudentCertificatesPage />} />
           <Route path="/profile" element={<StudentProfilePage />} />
         </Route>
 
@@ -87,8 +98,18 @@ export function AppRouter() {
           }
         >
           <Route path="/admin" element={<AdminDashboardPage />} />
+          <Route
+            path="/admin/accounts"
+            element={
+              <SuperAdminRoute>
+                <AdminAccountsPage />
+              </SuperAdminRoute>
+            }
+          />
           <Route path="/admin/students" element={<AdminStudentsPage />} />
           <Route path="/admin/courses" element={<AdminCoursesPage />} />
+          <Route path="/admin/assessments" element={<AdminAssessmentsPage />} />
+          <Route path="/admin/certificates" element={<AdminCertificatesPage />} />
           <Route path="/admin/progress" element={<AdminProgressPage />} />
         </Route>
       </Routes>

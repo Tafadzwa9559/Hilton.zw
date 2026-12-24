@@ -198,5 +198,130 @@ describe('One-Time Super Admin Initialization & Authorization', () => {
       env,
     );
     expect(studentEscalate.status).toBe(400);
+
+    // 5. Status endpoint confirms Super Admin exists and exposes zero secrets
+    const statusRes = await app.request('/api/setup/super-admin/status', {}, env);
+    expect(statusRes.status).toBe(200);
+    const statusRaw = await statusRes.text();
+    expect(statusRaw).not.toContain(VALID_SETUP_SECRET);
+    const statusJson = JSON.parse(statusRaw) as {
+      data: { setup_enabled: boolean; super_admin_exists: boolean };
+    };
+    expect(statusJson.data.super_admin_exists).toBe(true);
+  });
+
+  it('prevents concurrent initialization attempts atomically and preserves existing user roles', async () => {
+    const db = createSeededDatabase();
+    const factory = createMockSupabaseFactory(db, {});
+    const env = createTestEnv({ SUPER_ADMIN_SETUP_SECRET: VALID_SETUP_SECRET });
+
+    // 1. Attempting initialization with an existing student email is rejected without altering their role
+    const appSingle = createApp({ supabaseFactory: factory });
+    const existingEmailRes = await appSingle.request(
+      '/api/setup/super-admin',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Setup-Secret': VALID_SETUP_SECRET,
+        },
+        body: JSON.stringify({
+          full_name: 'Collision Attempt',
+          email: 'tendai@example.co.zw',
+          password: 'StrongPassword#2026',
+        }),
+      },
+      env,
+    );
+    expect(existingEmailRes.status).toBe(409);
+    expect(db.profiles.find((p) => p.id === IDS.student1)?.role).toBe('student');
+
+    // 2. Concurrent requests hitting the SAME Worker instance: exactly 1 succeeds (201), 1 fails (409)
+    const [resA, resB] = await Promise.all([
+      appSingle.request(
+        '/api/setup/super-admin',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Setup-Secret': VALID_SETUP_SECRET,
+          },
+          body: JSON.stringify({
+            full_name: 'Concurrent Admin A',
+            email: 'concurrent-a@hilton.zw',
+            password: 'StrongPassword#2026',
+          }),
+        },
+        env,
+      ),
+      appSingle.request(
+        '/api/setup/super-admin',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Setup-Secret': VALID_SETUP_SECRET,
+          },
+          body: JSON.stringify({
+            full_name: 'Concurrent Admin B',
+            email: 'concurrent-b@hilton.zw',
+            password: 'StrongPassword#2026',
+          }),
+        },
+        env,
+      ),
+    ]);
+
+    const statusesSameIsolate = [resA.status, resB.status].sort();
+    expect(statusesSameIsolate).toEqual([201, 409]);
+    expect(db.profiles.filter((p) => p.role === 'super_admin')).toHaveLength(1);
+
+    // 3. Cross-isolate concurrency simulation (2 separate BootstrapService instances racing on DB 23505)
+    const dbRace = createSeededDatabase();
+    const raceFactory = createMockSupabaseFactory(dbRace, {});
+    const appIsolate1 = createApp({ supabaseFactory: raceFactory });
+    const appIsolate2 = createApp({ supabaseFactory: raceFactory });
+
+    const [iso1, iso2] = await Promise.all([
+      appIsolate1.request(
+        '/api/setup/super-admin',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Setup-Secret': VALID_SETUP_SECRET,
+          },
+          body: JSON.stringify({
+            full_name: 'Isolate Admin 1',
+            email: 'iso-1@hilton.zw',
+            password: 'StrongPassword#2026',
+          }),
+        },
+        env,
+      ),
+      appIsolate2.request(
+        '/api/setup/super-admin',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Setup-Secret': VALID_SETUP_SECRET,
+          },
+          body: JSON.stringify({
+            full_name: 'Isolate Admin 2',
+            email: 'iso-2@hilton.zw',
+            password: 'StrongPassword#2026',
+          }),
+        },
+        env,
+      ),
+    ]);
+
+    const statusesCrossIsolate = [iso1.status, iso2.status].sort();
+    expect(statusesCrossIsolate).toEqual([201, 409]);
+    expect(dbRace.profiles.filter((p) => p.role === 'super_admin')).toHaveLength(1);
+    // Existing student & admin accounts remain completely intact
+    expect(dbRace.profiles.find((p) => p.id === IDS.student1)?.role).toBe('student');
+    expect(dbRace.profiles.find((p) => p.id === IDS.admin1)?.role).toBe('admin');
   });
 });

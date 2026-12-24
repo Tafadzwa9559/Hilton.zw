@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
   CheckCircle2,
@@ -15,6 +15,7 @@ import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { PasswordInput } from '../../components/ui/PasswordInput';
 import { Button, ButtonLink } from '../../components/ui/Button';
+import { InitAdminPasscodeDialog } from '../../components/auth/InitAdminPasscodeDialog';
 import {
   ErrorState,
   LoadingPanel,
@@ -53,6 +54,14 @@ function validateStrongAdminPassword(password: string): string | null {
 
 export function SuperAdminSetupPage() {
   useDocumentTitle('One-Time Super Admin Setup');
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const initialVerified = Boolean(
+    (location.state as { passcodeVerified?: boolean } | null)?.passcodeVerified,
+  );
+  const [passcodeVerified, setPasscodeVerified] = useState<boolean>(initialVerified);
+  const [showPasscodeDialog, setShowPasscodeDialog] = useState<boolean>(false);
 
   const [status, setStatus] = useState<ApiSuperAdminSetupStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(true);
@@ -232,6 +241,43 @@ export function SuperAdminSetupPage() {
                 <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
               </ButtonLink>
             </Card>
+          ) : !passcodeVerified ? (
+            <Card padding="lg" className="space-y-5 text-center">
+              <span
+                className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-[#EFF6FF] text-[#2563EB]"
+                aria-hidden="true"
+              >
+                <Lock className="h-6 w-6" />
+              </span>
+              <div className="space-y-1.5">
+                <h2 className="text-lg font-semibold text-[#10243A]">
+                  Initialization Passcode Required
+                </h2>
+                <p className="text-sm text-[#64748B]">
+                  Enter the initialization passcode to continue to the one-time
+                  Super Admin setup screen.
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <Button
+                  type="button"
+                  variant="outline"
+                  fullWidth
+                  onClick={() => navigate('/admin/login')}
+                >
+                  Back to Admin Login
+                </Button>
+                <Button
+                  type="button"
+                  variant="primary"
+                  fullWidth
+                  onClick={() => setShowPasscodeDialog(true)}
+                >
+                  <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  Enter Passcode
+                </Button>
+              </div>
+            </Card>
           ) : !status?.setup_enabled ? (
             <Card padding="lg" className="space-y-4">
               <StatusAlert
@@ -388,6 +434,15 @@ export function SuperAdminSetupPage() {
           </p>
         </div>
       </Container>
+
+      <InitAdminPasscodeDialog
+        open={showPasscodeDialog}
+        onClose={() => setShowPasscodeDialog(false)}
+        onVerified={() => {
+          setShowPasscodeDialog(false);
+          setPasscodeVerified(true);
+        }}
+      />
     </div>
   );
 }

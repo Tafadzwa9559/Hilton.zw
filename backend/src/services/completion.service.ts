@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Env } from '../types/env';
 import type {
+  Certificate,
   CompletionEvaluationResult,
   Enrollment,
   Lesson,
@@ -9,16 +10,20 @@ import type {
 } from '../types';
 import { AppError } from '../utils/errors';
 import { TelegramService } from './telegram.service';
+import { CertificateService } from './certificate.service';
 
 export class CompletionService {
   private readonly telegramService: TelegramService;
+  private readonly certificateService: CertificateService;
   private readonly nowProvider: () => Date;
 
   constructor(
     telegramService: TelegramService = new TelegramService(),
     nowProvider: () => Date = () => new Date(),
+    certificateService: CertificateService = new CertificateService(nowProvider),
   ) {
     this.telegramService = telegramService;
+    this.certificateService = certificateService;
     this.nowProvider = nowProvider;
   }
 
@@ -69,10 +74,10 @@ export class CompletionService {
     // 2. Retrieve student's progress for those lessons.
     const { data: progressRows, error: progressError } = await adminSupabase
       .from('lesson_progress')
-      .select('lesson_id, completed')
+      .select('*')
       .eq('student_id', studentId)
       .in('lesson_id', requiredLessonIds)
-      .returns<Pick<LessonProgress, 'lesson_id' | 'completed'>[]>();
+      .returns<LessonProgress[]>();
 
     if (progressError) {
       throw new AppError(
@@ -84,7 +89,13 @@ export class CompletionService {
     }
 
     const completedLessonIds = new Set(
-      (progressRows ?? []).filter((r) => r.completed).map((r) => r.lesson_id),
+      (progressRows ?? [])
+        .filter((r) => {
+          const videoDone = r.video_completed ?? r.completed;
+          const assessmentDone = r.assessment_passed ?? r.completed;
+          return r.completed && videoDone && assessmentDone;
+        })
+        .map((r) => r.lesson_id),
     );
     const completedCount = requiredLessonIds.filter((id) =>
       completedLessonIds.has(id),
@@ -166,6 +177,25 @@ export class CompletionService {
           : 'Telegram invitation provisioning failed; retry is available';
     }
 
+    // 7. Automatically and idempotently issue course completion certificate.
+    // Preserve course completion if certificate persistence fails temporarily.
+    let certificate: Certificate | null = null;
+    let certificateError: string | undefined;
+
+    try {
+      certificate =
+        await this.certificateService.issueCertificateForCompletedCourse(
+          adminSupabase,
+          studentId,
+          courseId,
+        );
+    } catch (err) {
+      certificateError =
+        err instanceof Error
+          ? err.message
+          : 'Certificate issuance failed; retry is available';
+    }
+
     return {
       course_id: courseId,
       course_completed: true,
@@ -174,7 +204,9 @@ export class CompletionService {
       total_lessons: requiredLessonIds.length,
       completed_at: completedAt,
       telegram_access: telegramAccess,
+      certificate,
       ...(telegramError ? { telegram_provisioning_error: telegramError } : {}),
+      ...(certificateError ? { certificate_error: certificateError } : {}),
     };
   }
 }

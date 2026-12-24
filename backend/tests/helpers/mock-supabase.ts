@@ -2,12 +2,22 @@ import crypto from 'node:crypto';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Env } from '../../src/types/env';
 import type {
+  AccountApprovalLog,
+  AssessmentOption,
+  AssessmentOptionLabel,
+  AssessmentQuestion,
+  AssessmentSettings,
+  Certificate,
   Course,
   CourseModule,
   Enrollment,
   Lesson,
+  LessonAssessment,
   LessonProgress,
   Profile,
+  StudentAssessmentAnswer,
+  StudentAssessmentAttempt,
+  StudentDeletionLog,
   TelegramAccess,
   VideoSession,
 } from '../../src/types';
@@ -38,6 +48,15 @@ export interface MuxWebhookEventRow {
 
 export interface MockDatabase {
   profiles: Profile[];
+  account_approval_logs: AccountApprovalLog[];
+  student_deletion_logs: StudentDeletionLog[];
+  certificates: Certificate[];
+  assessment_settings: AssessmentSettings[];
+  lesson_assessments: LessonAssessment[];
+  assessment_questions: AssessmentQuestion[];
+  assessment_options: AssessmentOption[];
+  student_assessment_attempts: StudentAssessmentAttempt[];
+  student_assessment_answers: StudentAssessmentAnswer[];
   courses: Course[];
   modules: CourseModule[];
   lessons: Lesson[];
@@ -87,10 +106,64 @@ export const IDS = {
   enrollment1: '77777777-7777-4777-8777-777777777771',
 } as const;
 
+export function seedPublishedAssessmentForLesson(
+  db: MockDatabase,
+  lessonId: string,
+  title: string,
+): { assessmentId: string; correctOptionByQuestionId: Record<string, string>; wrongOptionByQuestionId: Record<string, string> } {
+  const now = '2026-12-23T10:00:00.000Z';
+  const assessmentId = crypto.randomUUID();
+  db.lesson_assessments.push({
+    id: assessmentId,
+    lesson_id: lessonId,
+    title: `${title} — Assessment`,
+    instructions: 'Answer all 10 questions carefully to pass.',
+    pass_percentage: null,
+    published: true,
+    published_at: now,
+    created_at: now,
+    updated_at: now,
+  });
+
+  const labels: AssessmentOptionLabel[] = ['A', 'B', 'C', 'D'];
+  const correctOptionByQuestionId: Record<string, string> = {};
+  const wrongOptionByQuestionId: Record<string, string> = {};
+
+  for (let n = 1; n <= 10; n++) {
+    const qId = crypto.randomUUID();
+    db.assessment_questions.push({
+      id: qId,
+      assessment_id: assessmentId,
+      question_number: n,
+      question_text: `${title} — Question ${n}: Which Forex principle applies here?`,
+      explanation: `Explanation for Question ${n} of ${title}.`,
+      created_at: now,
+      updated_at: now,
+    });
+
+    for (const label of labels) {
+      const optId = crypto.randomUUID();
+      const isCorrect = label === 'B';
+      db.assessment_options.push({
+        id: optId,
+        question_id: qId,
+        option_label: label,
+        option_text: `Option ${label} for Q${n}`,
+        is_correct: isCorrect,
+        created_at: now,
+      });
+      if (isCorrect) correctOptionByQuestionId[qId] = optId;
+      else if (label === 'A') wrongOptionByQuestionId[qId] = optId;
+    }
+  }
+
+  return { assessmentId, correctOptionByQuestionId, wrongOptionByQuestionId };
+}
+
 export function createSeededDatabase(): MockDatabase {
   const now = '2026-12-23T10:00:00.000Z';
 
-  return {
+  const db: MockDatabase = {
     profiles: [
       {
         id: IDS.student1,
@@ -98,6 +171,10 @@ export function createSeededDatabase(): MockDatabase {
         email: 'tendai@example.co.zw',
         phone_number: '+263 77 412 8890',
         role: 'student',
+        account_status: 'approved',
+        email_verified: true,
+        email_verified_at: now,
+        approved_at: now,
         created_at: now,
         updated_at: now,
       },
@@ -107,6 +184,10 @@ export function createSeededDatabase(): MockDatabase {
         email: 'rudo@example.co.zw',
         phone_number: '+263 71 290 4412',
         role: 'student',
+        account_status: 'approved',
+        email_verified: true,
+        email_verified_at: now,
+        approved_at: now,
         created_at: now,
         updated_at: now,
       },
@@ -116,10 +197,33 @@ export function createSeededDatabase(): MockDatabase {
         email: 'admin@hilton.zw',
         phone_number: '+263 77 000 0001',
         role: 'admin',
+        account_status: 'approved',
+        email_verified: true,
+        email_verified_at: now,
+        approved_at: now,
         created_at: now,
         updated_at: now,
       },
     ],
+    account_approval_logs: [],
+    student_deletion_logs: [],
+    certificates: [],
+    assessment_settings: [
+      {
+        id: 1,
+        default_pass_percentage: 70,
+        required_question_count: 10,
+        required_video_completion_percent: 90,
+        allow_unlimited_attempts: true,
+        updated_by: null,
+        updated_at: now,
+      },
+    ],
+    lesson_assessments: [],
+    assessment_questions: [],
+    assessment_options: [],
+    student_assessment_attempts: [],
+    student_assessment_answers: [],
     courses: [
       {
         id: IDS.course1,
@@ -225,6 +329,12 @@ export function createSeededDatabase(): MockDatabase {
     telegram_access: [],
     mux_webhook_events: [],
   };
+
+  seedPublishedAssessmentForLesson(db, IDS.lesson1, 'Lesson 1: Welcome');
+  seedPublishedAssessmentForLesson(db, IDS.lesson2, 'Lesson 2: Systems');
+  seedPublishedAssessmentForLesson(db, IDS.lesson3, 'Lesson 3: Finale');
+
+  return db;
 }
 
 class MockQueryBuilder {
@@ -338,6 +448,28 @@ class MockQueryBuilder {
 
     if (this.operation === 'insert') {
       const items = Array.isArray(this.payload) ? this.payload : [this.payload!];
+      // Enforce unique (student_id, course_id) and unique certificate_code on certificates
+      if (this.table === 'certificates') {
+        for (const item of items) {
+          const dupStudentCourse = rows.find(
+            (r) =>
+              r.student_id === item.student_id && r.course_id === item.course_id,
+          );
+          const dupCode = rows.find(
+            (r) => r.certificate_code === item.certificate_code,
+          );
+          if (dupStudentCourse || dupCode) {
+            return {
+              data: null,
+              error: {
+                message:
+                  'duplicate key value violates unique constraint "certificates_unique_student_course"',
+                code: '23505',
+              },
+            };
+          }
+        }
+      }
       const inserted = items.map((item) => {
         const record: Record<string, unknown> = {
           id: item.id ?? crypto.randomUUID(),
@@ -354,6 +486,22 @@ class MockQueryBuilder {
 
     if (this.operation === 'upsert') {
       const item = this.payload as Record<string, unknown>;
+      // Enforce PostgreSQL partial unique index `profiles_single_super_admin_idx`
+      if (this.table === 'profiles' && item.role === 'super_admin') {
+        const anotherSuperAdmin = rows.find(
+          (row) => row.role === 'super_admin' && row.id !== item.id,
+        );
+        if (anotherSuperAdmin) {
+          return {
+            data: null,
+            error: {
+              message:
+                'duplicate key value violates unique constraint "profiles_single_super_admin_idx"',
+              code: '23505',
+            },
+          };
+        }
+      }
       const existing = rows.find((row) =>
         this.onConflictCols.every((col) => row[col] === item[col]),
       );
@@ -427,7 +575,10 @@ class MockQueryBuilder {
 
 export function createMockSupabaseFactory(
   db: MockDatabase,
-  tokenMap: Record<string, { id: string; email: string }>,
+  tokenMap: Record<
+    string,
+    { id: string; email: string; email_confirmed_at?: string | null }
+  >,
 ): SupabaseClientFactory {
   const buildClient = (): SupabaseClient => {
     const mock = {
@@ -437,7 +588,15 @@ export function createMockSupabaseFactory(
           if (!user) {
             return { data: { user: null }, error: { message: 'Invalid JWT' } };
           }
-          return { data: { user }, error: null };
+          return {
+            data: {
+              user: {
+                email_confirmed_at: '2026-12-23T10:00:00.000Z',
+                ...user,
+              },
+            },
+            error: null,
+          };
         },
         admin: {
           async createUser(params: {
@@ -469,6 +628,23 @@ export function createMockSupabaseFactory(
             };
           },
           async deleteUser(_userId: string) {
+            return { data: {}, error: null };
+          },
+          async getUserById(userId: string) {
+            const prof = db.profiles.find((p) => p.id === userId);
+            if (!prof) return { data: { user: null }, error: null };
+            return {
+              data: {
+                user: {
+                  id: prof.id,
+                  email: prof.email,
+                  last_sign_in_at: '2026-12-23T12:30:00.000Z',
+                },
+              },
+              error: null,
+            };
+          },
+          async updateUserById(_userId: string, _attrs: Record<string, unknown>) {
             return { data: {}, error: null };
           },
         },

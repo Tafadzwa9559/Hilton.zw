@@ -8,7 +8,10 @@ import { PasswordInput } from '../../components/ui/PasswordInput';
 import { Button } from '../../components/ui/Button';
 import { StatusAlert } from '../../components/common/StateBanner';
 import { useAuth } from '../../context/AuthContext';
-import { isAdminRole } from '../../types/api';
+import {
+  AccountStatusError,
+  PortalRoleMismatchError,
+} from '../../utils/portalAuth';
 import { validateEmail } from '../../utils/validation';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 
@@ -22,6 +25,8 @@ export function LoginPage() {
     isConfigured,
     sessionExpired,
     clearSessionExpired,
+    accountBlockNotice,
+    clearAccountBlockNotice,
   } = useAuth();
 
   const redirectFrom =
@@ -32,6 +37,7 @@ export function LoginPage() {
   const [rememberMe, setRememberMe] = useState(true);
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [redirectHintPath, setRedirectHintPath] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [showResetForm, setShowResetForm] = useState(false);
@@ -54,27 +60,37 @@ export function LoginPage() {
 
     setIsSubmitting(true);
     setSubmitError(null);
+    setRedirectHintPath(null);
     clearSessionExpired();
+    clearAccountBlockNotice();
 
     try {
-      const profile = await signIn(email, password);
-      if (redirectFrom && redirectFrom !== '/login' && redirectFrom !== '/register') {
-        if (redirectFrom.startsWith('/admin') && !isAdminRole(profile?.role)) {
-          navigate('/dashboard', { replace: true });
-        } else {
-          navigate(redirectFrom, { replace: true });
-        }
-      } else if (isAdminRole(profile?.role)) {
-        navigate('/admin', { replace: true });
-      } else {
-        navigate('/dashboard', { replace: true });
-      }
+      await signIn(email, password, 'student');
+      const safeTarget =
+        redirectFrom &&
+        redirectFrom !== '/login' &&
+        redirectFrom !== '/register' &&
+        !redirectFrom.startsWith('/admin')
+          ? redirectFrom
+          : '/dashboard';
+      navigate(safeTarget, { replace: true });
     } catch (err) {
-      setSubmitError(
-        err instanceof Error
-          ? err.message
-          : 'Invalid email or password. Please try again.',
-      );
+      if (err instanceof PortalRoleMismatchError) {
+        setSubmitError(err.message);
+        setRedirectHintPath(err.redirectPath);
+      } else if (err instanceof AccountStatusError) {
+        if (err.accountStatus === 'pending_approval') {
+          navigate('/pending-approval', { replace: true });
+          return;
+        }
+        setSubmitError(err.message);
+      } else {
+        setSubmitError(
+          err instanceof Error
+            ? err.message
+            : 'Invalid email or password. Please try again.',
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -135,8 +151,33 @@ export function LoginPage() {
             />
           )}
 
+          {accountBlockNotice && !submitError && (
+            <StatusAlert
+              tone={
+                accountBlockNotice.status === 'pending_verification'
+                  ? 'info'
+                  : 'error'
+              }
+              message={accountBlockNotice.message}
+            />
+          )}
+
           <Card padding="lg" className="space-y-5">
-            {submitError && <StatusAlert tone="error" message={submitError} />}
+            {submitError && (
+              <div className="space-y-2">
+                <StatusAlert tone="error" message={submitError} />
+                {redirectHintPath && (
+                  <p className="text-center text-xs text-[#64748B]">
+                    <Link
+                      to={redirectHintPath}
+                      className="font-semibold text-[#2563EB] hover:text-[#1E40AF] underline underline-offset-2"
+                    >
+                      Go to Admin Console Login →
+                    </Link>
+                  </p>
+                )}
+              </div>
+            )}
             {resetMessage && <StatusAlert tone="success" message={resetMessage} />}
 
             <form onSubmit={(e) => void handleSubmit(e)} noValidate className="space-y-4">

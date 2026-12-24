@@ -48,6 +48,12 @@ export function createLessonRoutes(
               progress_percentage: Number(context.progress.progress_percentage),
               watched_seconds: context.progress.watched_seconds,
               last_position_seconds: context.progress.last_position_seconds ?? 0,
+              video_completed: Boolean(
+                context.progress.video_completed || context.progress.completed,
+              ),
+              assessment_passed: Boolean(
+                context.progress.assessment_passed || context.progress.completed,
+              ),
               completed: context.progress.completed,
               last_watched_at: context.progress.last_watched_at,
               completed_at: context.progress.completed_at,
@@ -56,6 +62,8 @@ export function createLessonRoutes(
               progress_percentage: 0,
               watched_seconds: 0,
               last_position_seconds: 0,
+              video_completed: false,
+              assessment_passed: false,
               completed: false,
               last_watched_at: null,
               completed_at: null,

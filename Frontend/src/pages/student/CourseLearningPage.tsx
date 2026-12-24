@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardCheck,
   Clock,
   ExternalLink,
   Film,
@@ -26,8 +27,10 @@ import {
   StatusAlert,
 } from '../../components/common/StateBanner';
 import { MuxLessonPlayer } from '../../components/video/MuxLessonPlayer';
+import { LessonAssessmentModal } from '../../components/assessment/LessonAssessmentModal';
 import { FOREX_MEDIA } from '../../assets';
 import {
+  assessmentApi,
   courseApi,
   lessonApi,
   progressApi,
@@ -35,6 +38,7 @@ import {
 } from '../../services/api';
 import { ApiClientError } from '../../lib/apiClient';
 import type {
+  ApiAssessmentResult,
   ApiAuthorizedPlayback,
   ApiCourse,
   ApiCourseCompletionResult,
@@ -42,7 +46,9 @@ import type {
   ApiCourseProgressSummary,
   ApiLessonDetail,
   ApiLessonPlaybackResponse,
+  ApiStartedAssessmentAttempt,
   ApiStartSessionResponse,
+  ApiStudentAssessmentOverview,
   ApiStudentLesson,
   ApiTelegramAccess,
 } from '../../types/api';
@@ -90,6 +96,18 @@ export function CourseLearningPage() {
   );
   const [isRetryingTelegram, setIsRetryingTelegram] = useState<boolean>(false);
   const [mobileLessonsOpen, setMobileLessonsOpen] = useState<boolean>(false);
+
+  // Compulsory 10-question lesson assessment state
+  const [assessmentOverview, setAssessmentOverview] =
+    useState<ApiStudentAssessmentOverview | null>(null);
+  const [activeAttempt, setActiveAttempt] =
+    useState<ApiStartedAssessmentAttempt | null>(null);
+  const [reviewResult, setReviewResult] = useState<ApiAssessmentResult | null>(
+    null,
+  );
+  const [assessmentModalOpen, setAssessmentModalOpen] = useState(false);
+  const [isStartingAssessment, setIsStartingAssessment] = useState(false);
+  const [isLoadingReview, setIsLoadingReview] = useState(false);
 
   const sessionRef = useRef<ApiStartSessionResponse | null>(null);
   sessionRef.current = session;
@@ -177,10 +195,15 @@ export function CourseLearningPage() {
     setSession(null);
     setIsPlaying(false);
     setActionAlert(null);
+    setAssessmentOverview(null);
 
     try {
-      const detail = await lessonApi.getLesson(lessonId);
+      const [detail, assessOverview] = await Promise.all([
+        lessonApi.getLesson(lessonId),
+        assessmentApi.getLessonOverview(lessonId).catch(() => null),
+      ]);
       setLessonDetail(detail);
+      setAssessmentOverview(assessOverview);
       setWatchedSeconds(detail.progress.watched_seconds);
       setLastPositionSeconds(detail.progress.last_position_seconds ?? 0);
       currentTimeRef.current = detail.progress.last_position_seconds ?? 0;
@@ -322,28 +345,35 @@ export function CourseLearningPage() {
       setWatchedSeconds(completed.watched_seconds);
       setLessonProgressPct(completed.progress_percentage);
 
-      if (completed.course_completion.course_completed) {
+      if (completed.course_completion?.course_completed) {
         setCompletionResult(completed.course_completion);
         if (completed.course_completion.telegram_access) {
           setTelegramAccess(completed.course_completion.telegram_access);
         }
       }
 
-      // Reload authoritative lessons & progress from backend so next lesson unlocks server-side.
-      const [updatedLessons, updatedProgress] = await Promise.all([
-        courseApi.getLessons(course.id),
-        courseApi.getProgress(course.id),
-      ]);
+      // Reload authoritative lessons, progress & assessment eligibility from backend.
+      const [updatedLessons, updatedProgress, updatedAssessment] =
+        await Promise.all([
+          courseApi.getLessons(course.id),
+          courseApi.getProgress(course.id),
+          assessmentApi.getLessonOverview(lessonDetail.id).catch(() => null),
+        ]);
       setLessons(updatedLessons);
       setCourseProgress(updatedProgress);
+      if (updatedAssessment) {
+        setAssessmentOverview(updatedAssessment);
+      }
       setLessonDetail((prev) =>
         prev
           ? {
               ...prev,
-              status: 'completed',
+              status: completed.completed ? 'completed' : prev.status,
               progress: {
                 ...prev.progress,
-                completed: true,
+                video_completed: true,
+                assessment_passed: Boolean(completed.assessment_passed),
+                completed: completed.completed,
                 progress_percentage: completed.progress_percentage,
                 watched_seconds: completed.watched_seconds,
                 completed_at: completed.completed_at,
@@ -354,9 +384,13 @@ export function CourseLearningPage() {
 
       setActionAlert({
         tone: 'success',
-        text: completed.course_completion.course_completed
-          ? 'Lesson and full Forex course completed! Your Telegram community access is ready.'
-          : 'Lesson marked completed by the server. The next lesson is now unlocked.',
+        text: completed.course_completion?.course_completed
+          ? completed.course_completion.certificate
+            ? `Lesson and full Forex course completed! Certificate ${completed.course_completion.certificate.certificate_code} has been issued and your Telegram access is ready.`
+            : 'Lesson and full Forex course completed! Your certificate and Telegram community access are ready.'
+          : completed.completed
+            ? 'Lesson completed! The next lesson is now unlocked.'
+            : 'Video requirement verified! Click "Start Assessment" below and pass the 10-question quiz to unlock the next lesson.',
       });
     } catch (err) {
       setActionAlert({
@@ -370,6 +404,102 @@ export function CourseLearningPage() {
       setIsCompleting(false);
     }
   }, [course, lessonDetail, sendHeartbeatNow]);
+
+  const handleStartAssessment = useCallback(async () => {
+    if (!lessonDetail) return;
+    setIsStartingAssessment(true);
+    setActionAlert(null);
+    try {
+      const started = await assessmentApi.startAttempt(lessonDetail.id);
+      setReviewResult(null);
+      setActiveAttempt(started);
+      setAssessmentModalOpen(true);
+    } catch (err) {
+      setActionAlert({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to start the lesson assessment right now.',
+      });
+    } finally {
+      setIsStartingAssessment(false);
+    }
+  }, [lessonDetail]);
+
+  const handleViewLatestAssessmentResult = useCallback(async () => {
+    const latestId = assessmentOverview?.latest_attempt?.id;
+    if (!latestId) return;
+    setIsLoadingReview(true);
+    setActionAlert(null);
+    try {
+      const review = await assessmentApi.getAttemptReview(latestId);
+      setActiveAttempt(null);
+      setReviewResult(review);
+      setAssessmentModalOpen(true);
+    } catch (err) {
+      setActionAlert({
+        tone: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Unable to load your assessment results.',
+      });
+    } finally {
+      setIsLoadingReview(false);
+    }
+  }, [assessmentOverview]);
+
+  const handleAssessmentSubmitted = useCallback(
+    async (graded: ApiAssessmentResult) => {
+      if (!course || !lessonDetail) return;
+
+      if (graded.course_completion?.course_completed) {
+        setCompletionResult(graded.course_completion);
+        if (graded.course_completion.telegram_access) {
+          setTelegramAccess(graded.course_completion.telegram_access);
+        }
+      }
+
+      const [updatedLessons, updatedProgress, updatedOverview] =
+        await Promise.all([
+          courseApi.getLessons(course.id),
+          courseApi.getProgress(course.id),
+          assessmentApi.getLessonOverview(lessonDetail.id).catch(() => null),
+        ]);
+
+      setLessons(updatedLessons);
+      setCourseProgress(updatedProgress);
+      if (updatedOverview) setAssessmentOverview(updatedOverview);
+
+      if (graded.passed) {
+        setLessonDetail((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'completed',
+                progress: {
+                  ...prev.progress,
+                  video_completed: true,
+                  assessment_passed: true,
+                  completed: true,
+                  completed_at: graded.submitted_at,
+                },
+              }
+            : prev,
+        );
+        setActionAlert({
+          tone: 'success',
+          text: graded.course_completion?.course_completed
+            ? graded.course_completion.certificate
+              ? `Assessment passed (${Math.round(graded.score_percentage)}%) and course completed! Certificate ${graded.course_completion.certificate.certificate_code} is ready.`
+              : `Assessment passed (${Math.round(graded.score_percentage)}%) and full Forex course completed!`
+            : `Assessment passed (${Math.round(graded.score_percentage)}%)! The next lesson is now unlocked.`,
+        });
+      }
+    },
+    [course, lessonDetail],
+  );
 
   const handleVideoEnded = useCallback(() => {
     void (async () => {
@@ -744,6 +874,129 @@ export function CourseLearningPage() {
                   size="sm"
                 />
 
+                {/* Compulsory 10-Question Lesson Assessment Panel */}
+                {(() => {
+                  const isVideoDone = Boolean(
+                    lessonDetail.progress.video_completed ||
+                      lessonDetail.progress.completed ||
+                      assessmentOverview?.video_completed,
+                  );
+                  const isQuizPassed = Boolean(
+                    lessonDetail.progress.assessment_passed ||
+                      lessonDetail.progress.completed ||
+                      assessmentOverview?.assessment_passed,
+                  );
+
+                  return (
+                    <div className="rounded-xl border border-[#BFDBFE] bg-[#EFF6FF]/45 p-4 space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5 min-w-0">
+                          <span
+                            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white border border-[#BFDBFE] text-[#2563EB]"
+                            aria-hidden="true"
+                          >
+                            <ClipboardCheck className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <h3 className="text-sm font-semibold text-[#10243A]">
+                              Compulsory 10-Question Lesson Assessment
+                            </h3>
+                            <p className="text-xs text-[#64748B]">
+                              Pass mark:{' '}
+                              {assessmentOverview?.required_pass_percentage ?? 70}
+                              % · Required to unlock the next lesson
+                            </p>
+                          </div>
+                        </div>
+
+                        <Badge
+                          tone={
+                            isQuizPassed
+                              ? 'success'
+                              : isVideoDone
+                                ? 'primary'
+                                : 'neutral'
+                          }
+                        >
+                          {isQuizPassed
+                            ? 'Passed'
+                            : isVideoDone
+                              ? 'Ready to Start'
+                              : 'Watch Video First'}
+                        </Badge>
+                      </div>
+
+                      {assessmentOverview?.latest_attempt && (
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[#475569]">
+                          <span>
+                            Attempts: <strong>{assessmentOverview.attempt_count}</strong>
+                          </span>
+                          <span>
+                            Latest score:{' '}
+                            <strong>
+                              {Math.round(
+                                assessmentOverview.latest_attempt.score_percentage,
+                              )}
+                              %
+                            </strong>
+                          </span>
+                          {assessmentOverview.highest_score !== null && (
+                            <span>
+                              Highest:{' '}
+                              <strong>
+                                {Math.round(assessmentOverview.highest_score)}%
+                              </strong>
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isVideoDone && assessmentOverview?.can_start && (
+                          <Button
+                            type="button"
+                            variant="primary"
+                            size="sm"
+                            isLoading={isStartingAssessment}
+                            onClick={() => void handleStartAssessment()}
+                          >
+                            <ClipboardCheck
+                              className="h-4 w-4 shrink-0"
+                              aria-hidden="true"
+                            />
+                            {isQuizPassed
+                              ? 'Retake Assessment'
+                              : assessmentOverview.attempt_count > 0
+                                ? 'Retry Assessment'
+                                : 'Start Assessment'}
+                          </Button>
+                        )}
+
+                        {isVideoDone &&
+                          assessmentOverview &&
+                          !assessmentOverview.assessment_published && (
+                            <p className="text-xs text-amber-700 font-medium">
+                              This lesson&apos;s 10-question assessment is being
+                              finalized by the instructor.
+                            </p>
+                          )}
+
+                        {assessmentOverview?.latest_attempt && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            isLoading={isLoadingReview}
+                            onClick={() => void handleViewLatestAssessmentResult()}
+                          >
+                            View Latest Results
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 {/* Sequential Navigation Controls */}
                 <div className="flex flex-col gap-3 border-t border-[#E2E8F0] pt-5 sm:flex-row sm:items-center sm:justify-between">
                   <Button
@@ -760,7 +1013,10 @@ export function CourseLearningPage() {
                   </Button>
 
                   <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full sm:w-auto">
-                    {!isCurrentLessonCompleted && (
+                    {!(
+                      lessonDetail.progress.video_completed ||
+                      lessonDetail.progress.completed
+                    ) && (
                       <Button
                         variant="secondary"
                         size="md"
@@ -770,7 +1026,7 @@ export function CourseLearningPage() {
                         className="w-full sm:w-auto"
                       >
                         <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                        Verify &amp; Complete
+                        Verify Video Completion
                       </Button>
                     )}
 
@@ -846,6 +1102,24 @@ export function CourseLearningPage() {
           </Card>
         </div>
       </div>
+
+      <LessonAssessmentModal
+        key={activeAttempt?.attempt_id ?? reviewResult?.attempt_id ?? 'closed'}
+        open={assessmentModalOpen}
+        attempt={activeAttempt}
+        initialResult={reviewResult}
+        onClose={() => {
+          setAssessmentModalOpen(false);
+          setActiveAttempt(null);
+          setReviewResult(null);
+        }}
+        onSubmitted={(graded) => void handleAssessmentSubmitted(graded)}
+        onRetry={handleStartAssessment}
+        hasNextLesson={Boolean(nextLesson)}
+        onContinueNextLesson={() => {
+          if (nextLesson) setSelectedLessonId(nextLesson.id);
+        }}
+      />
     </div>
   );
 }

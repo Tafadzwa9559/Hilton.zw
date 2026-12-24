@@ -1,4 +1,5 @@
 import {
+  apiDownloadBlob,
   apiRequest,
   ApiClientError,
   type ApiRequestOptions,
@@ -6,24 +7,40 @@ import {
 import { supabase } from '../lib/supabase';
 import {
   normalizeUserRole,
+  type ApiAccountActionResponse,
+  type ApiAccountStatus,
+  type ApiAdminAccountDetail,
+  type ApiAdminAccountsResponse,
+  type ApiAdminAssessmentAnalytics,
+  type ApiAdminAssessmentDetail,
   type ApiAdminLessonPreviewResponse,
   type ApiAdminOverview,
+  type ApiAdminQuestionWithOptions,
   type ApiAdminStudentDetail,
   type ApiAdminStudentProgress,
   type ApiAdminStudentSummary,
+  type ApiAssessmentOptionLabel,
+  type ApiAssessmentResult,
+  type ApiAssessmentSettings,
+  type ApiCertificate,
+  type ApiCertificateVerification,
   type ApiCompleteLessonResponse,
   type ApiCourse,
   type ApiCourseModule,
   type ApiCourseProgressSummary,
+  type ApiDeleteStudentResult,
   type ApiDirectUploadResponse,
   type ApiEnrollment,
   type ApiHeartbeatResponse,
   type ApiLesson,
+  type ApiLessonAssessment,
   type ApiLessonDetail,
   type ApiLessonPlaybackResponse,
   type ApiProfile,
   type ApiPublicCourse,
+  type ApiStartedAssessmentAttempt,
   type ApiStartSessionResponse,
+  type ApiStudentAssessmentOverview,
   type ApiStudentLesson,
   type ApiTelegramAccess,
 } from '../types/api';
@@ -130,6 +147,15 @@ export const publicApi = {
           lesson_count: list.length,
           lessons: list,
         };
+      },
+    );
+  },
+  verifyCertificate(code: string, opts?: ReqOpts) {
+    return apiRequest<ApiCertificateVerification>(
+      `/api/public/certificates/verify/${encodeURIComponent(code.trim())}`,
+      {
+        auth: false,
+        ...opts,
       },
     );
   },
@@ -540,18 +566,110 @@ export const telegramApi = {
   },
 };
 
+export const certificateApi = {
+  listMine(opts?: ReqOpts) {
+    return withSupabaseReadFallback(
+      () => apiRequest<ApiCertificate[]>('/api/certificates', opts),
+      async () => {
+        const userId = await getCurrentSupabaseUserId();
+        const { data, error } = await supabase!
+          .from('certificates')
+          .select('*')
+          .eq('student_id', userId)
+          .order('issued_at', { ascending: false })
+          .returns<ApiCertificate[]>();
+        if (error) {
+          if (isMissingTableError(error)) return [];
+          throw mapSupabaseReadError(error, 'certificates');
+        }
+        return data ?? [];
+      },
+    );
+  },
+  issueForCourse(courseId: string, opts?: ReqOpts) {
+    return apiRequest<ApiCertificate>(
+      `/api/certificates/courses/${courseId}/issue`,
+      {
+        method: 'POST',
+        ...opts,
+      },
+    );
+  },
+  downloadPdf(certificateId: string, certificateCode?: string, opts?: ReqOpts) {
+    return apiDownloadBlob(
+      `/api/certificates/${certificateId}/download`,
+      `Hilton-zw-Certificate-${certificateCode || certificateId}.pdf`,
+      opts,
+    );
+  },
+};
+
+export const assessmentApi = {
+  getLessonOverview(lessonId: string, opts?: ReqOpts) {
+    return apiRequest<ApiStudentAssessmentOverview>(
+      `/api/assessments/lessons/${lessonId}`,
+      opts,
+    );
+  },
+  startAttempt(lessonId: string, opts?: ReqOpts) {
+    return apiRequest<ApiStartedAssessmentAttempt>(
+      `/api/assessments/lessons/${lessonId}/start`,
+      {
+        method: 'POST',
+        ...opts,
+      },
+    );
+  },
+  submitAttempt(
+    attemptId: string,
+    answers: Array<{ question_id: string; selected_option_id: string }>,
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiAssessmentResult>(
+      `/api/assessments/attempts/${attemptId}/submit`,
+      {
+        method: 'POST',
+        body: { answers },
+        ...opts,
+      },
+    );
+  },
+  getAttemptReview(attemptId: string, opts?: ReqOpts) {
+    return apiRequest<ApiAssessmentResult>(
+      `/api/assessments/attempts/${attemptId}`,
+      opts,
+    );
+  },
+};
+
 export const adminApi = {
   getOverview(opts?: ReqOpts) {
     return apiRequest<ApiAdminOverview>('/api/admin/overview', opts);
   },
-  listStudents(opts?: ReqOpts) {
-    return apiRequest<ApiAdminStudentSummary[]>('/api/admin/students', opts);
+  listStudents(opts?: ReqOpts & { includeDeleted?: boolean }) {
+    const qs = opts?.includeDeleted ? '?include_deleted=true' : '';
+    return apiRequest<ApiAdminStudentSummary[]>(`/api/admin/students${qs}`, opts);
   },
   getStudent(studentId: string, opts?: ReqOpts) {
     return apiRequest<ApiAdminStudentDetail>(
       `/api/admin/students/${studentId}`,
       opts,
     );
+  },
+  deleteStudent(
+    studentId: string,
+    payload: {
+      mode?: 'soft' | 'permanent';
+      reason?: string;
+      confirm_email?: string;
+    } = {},
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiDeleteStudentResult>(`/api/admin/students/${studentId}`, {
+      method: 'DELETE',
+      body: payload,
+      ...opts,
+    });
   },
   getStudentProgress(studentId: string, opts?: ReqOpts) {
     return apiRequest<ApiAdminStudentProgress>(
@@ -666,7 +784,7 @@ export const adminApi = {
       module_id?: string | null;
       title: string;
       description: string;
-      duration_seconds: number;
+      duration_seconds?: number;
       sequence_number: number;
       published?: boolean;
     },
@@ -760,6 +878,231 @@ export const adminApi = {
         body: { course_id: courseId },
         ...opts,
       },
+    );
+  },
+  listAccounts(
+    params: { status?: 'all' | ApiAccountStatus; search?: string } = {},
+    opts?: ReqOpts,
+  ) {
+    const query = new URLSearchParams();
+    if (params.status && params.status !== 'all') {
+      query.set('status', params.status);
+    }
+    if (params.search?.trim()) {
+      query.set('search', params.search.trim());
+    }
+    const qs = query.toString();
+    return apiRequest<ApiAdminAccountsResponse>(
+      `/api/admin/accounts${qs ? `?${qs}` : ''}`,
+      opts,
+    );
+  },
+  getAccountDetail(userId: string, opts?: ReqOpts) {
+    return apiRequest<ApiAdminAccountDetail>(
+      `/api/admin/accounts/${userId}`,
+      opts,
+    );
+  },
+  approveAccount(userId: string, reason?: string, opts?: ReqOpts) {
+    return apiRequest<ApiAccountActionResponse>(
+      `/api/admin/accounts/${userId}/approve`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        ...opts,
+      },
+    );
+  },
+  rejectAccount(userId: string, reason?: string, opts?: ReqOpts) {
+    return apiRequest<ApiAccountActionResponse>(
+      `/api/admin/accounts/${userId}/reject`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        ...opts,
+      },
+    );
+  },
+  suspendAccount(userId: string, reason?: string, opts?: ReqOpts) {
+    return apiRequest<ApiAccountActionResponse>(
+      `/api/admin/accounts/${userId}/suspend`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        ...opts,
+      },
+    );
+  },
+  reactivateAccount(userId: string, reason?: string, opts?: ReqOpts) {
+    return apiRequest<ApiAccountActionResponse>(
+      `/api/admin/accounts/${userId}/reactivate`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        ...opts,
+      },
+    );
+  },
+  listCertificates(
+    params: { search?: string; status?: 'all' | 'active' | 'revoked' } = {},
+    opts?: ReqOpts,
+  ) {
+    const query = new URLSearchParams();
+    if (params.search?.trim()) query.set('search', params.search.trim());
+    if (params.status && params.status !== 'all') {
+      query.set('status', params.status);
+    }
+    const qs = query.toString();
+    return apiRequest<ApiCertificate[]>(
+      `/api/admin/certificates${qs ? `?${qs}` : ''}`,
+      opts,
+    );
+  },
+  downloadCertificatePdf(
+    certificateId: string,
+    certificateCode?: string,
+    opts?: ReqOpts,
+  ) {
+    return apiDownloadBlob(
+      `/api/admin/certificates/${certificateId}/download`,
+      `Hilton-zw-Certificate-${certificateCode || certificateId}.pdf`,
+      opts,
+    );
+  },
+  revokeCertificate(certificateId: string, reason?: string, opts?: ReqOpts) {
+    return apiRequest<ApiCertificate>(
+      `/api/admin/certificates/${certificateId}/revoke`,
+      {
+        method: 'POST',
+        body: reason?.trim() ? { reason: reason.trim() } : {},
+        ...opts,
+      },
+    );
+  },
+  getAssessmentSettings(opts?: ReqOpts) {
+    return apiRequest<ApiAssessmentSettings>('/api/admin/assessments/settings', opts);
+  },
+  updateAssessmentSettings(
+    payload: {
+      default_pass_percentage?: number;
+      required_video_completion_percent?: number;
+      allow_unlimited_attempts?: boolean;
+    },
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiAssessmentSettings>('/api/admin/assessments/settings', {
+      method: 'PUT',
+      body: payload,
+      ...opts,
+    });
+  },
+  getLessonAssessment(lessonId: string, opts?: ReqOpts) {
+    return apiRequest<ApiAdminAssessmentDetail>(
+      `/api/admin/assessments/lessons/${lessonId}`,
+      opts,
+    );
+  },
+  saveLessonAssessment(
+    lessonId: string,
+    payload: {
+      title?: string;
+      instructions?: string;
+      pass_percentage?: number | null;
+    },
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiLessonAssessment>(
+      `/api/admin/assessments/lessons/${lessonId}`,
+      {
+        method: 'PUT',
+        body: payload,
+        ...opts,
+      },
+    );
+  },
+  createAssessmentQuestion(
+    lessonId: string,
+    payload: {
+      question_number: number;
+      question_text: string;
+      explanation: string;
+      options: Array<{
+        option_label: ApiAssessmentOptionLabel;
+        option_text: string;
+        is_correct: boolean;
+      }>;
+    },
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiAdminQuestionWithOptions>(
+      `/api/admin/assessments/lessons/${lessonId}/questions`,
+      {
+        method: 'POST',
+        body: payload,
+        ...opts,
+      },
+    );
+  },
+  updateAssessmentQuestion(
+    questionId: string,
+    payload: {
+      question_number: number;
+      question_text: string;
+      explanation: string;
+      options: Array<{
+        option_label: ApiAssessmentOptionLabel;
+        option_text: string;
+        is_correct: boolean;
+      }>;
+    },
+    opts?: ReqOpts,
+  ) {
+    return apiRequest<ApiAdminQuestionWithOptions>(
+      `/api/admin/assessments/questions/${questionId}`,
+      {
+        method: 'PUT',
+        body: payload,
+        ...opts,
+      },
+    );
+  },
+  deleteAssessmentQuestion(questionId: string, opts?: ReqOpts) {
+    return apiRequest<{ id: string; assessment_unpublished: boolean }>(
+      `/api/admin/assessments/questions/${questionId}`,
+      {
+        method: 'DELETE',
+        ...opts,
+      },
+    );
+  },
+  setAssessmentPublished(lessonId: string, published: boolean, opts?: ReqOpts) {
+    return apiRequest<ApiLessonAssessment>(
+      `/api/admin/assessments/lessons/${lessonId}/publish`,
+      {
+        method: 'PATCH',
+        body: { published },
+        ...opts,
+      },
+    );
+  },
+  getAssessmentAnalytics(
+    params: {
+      course_id?: string;
+      module_id?: string;
+      lesson_id?: string;
+      student_id?: string;
+    } = {},
+    opts?: ReqOpts,
+  ) {
+    const query = new URLSearchParams();
+    if (params.course_id) query.set('course_id', params.course_id);
+    if (params.module_id) query.set('module_id', params.module_id);
+    if (params.lesson_id) query.set('lesson_id', params.lesson_id);
+    if (params.student_id) query.set('student_id', params.student_id);
+    const qs = query.toString();
+    return apiRequest<ApiAdminAssessmentAnalytics>(
+      `/api/admin/assessments/analytics${qs ? `?${qs}` : ''}`,
+      opts,
     );
   },
 };

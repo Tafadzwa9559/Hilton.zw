@@ -2,7 +2,6 @@ import { Hono } from 'hono';
 import type { AppBindings } from '../types/env';
 import type { SupabaseClientFactory } from '../config/supabase';
 import type {
-  Course,
   Enrollment,
   Lesson,
   LessonProgress,
@@ -16,7 +15,26 @@ import {
 } from '../services/lesson.service';
 import { VideoService } from '../services/video.service';
 import { TelegramService } from '../services/telegram.service';
+import { AccountApprovalService } from '../services/account-approval.service';
+import { CertificateService } from '../services/certificate.service';
+import { AssessmentService } from '../services/assessment.service';
+import {
+  StudentManagementService,
+  type ExpandedAdminStudentSummary,
+} from '../services/student-management.service';
 import { superAdminMiddleware } from '../middleware/admin';
+import {
+  accountActionSchema,
+  accountListQuerySchema,
+  deleteStudentSchema,
+  revokeCertificateSchema,
+} from '../validators/account.validator';
+import {
+  assessmentQuestionInputSchema,
+  publishAssessmentSchema,
+  updateAssessmentSettingsSchema,
+  upsertLessonAssessmentSchema,
+} from '../validators/assessment.validator';
 import {
   createCourseSchema,
   createLessonSchema,
@@ -33,15 +51,7 @@ import {
 import { AppError, badRequest, notFound } from '../utils/errors';
 import { ok } from '../utils/response';
 
-export interface AdminStudentSummary extends Profile {
-  course_id: string | null;
-  enrollment_status: 'active' | 'completed' | 'suspended' | null;
-  completed_lessons: number;
-  total_lessons: number;
-  progress_percentage: number;
-  telegram_status: TelegramAccess['invitation_status'] | 'locked';
-  last_watched_at: string | null;
-}
+export type AdminStudentSummary = ExpandedAdminStudentSummary;
 
 export function createAdminRoutes(
   supabaseFactory: SupabaseClientFactory,
@@ -50,211 +60,222 @@ export function createAdminRoutes(
     lessonService?: LessonService;
     videoService?: VideoService;
     telegramService?: TelegramService;
+    accountApprovalService?: AccountApprovalService;
+    studentManagementService?: StudentManagementService;
+    certificateService?: CertificateService;
+    assessmentService?: AssessmentService;
   } = {},
 ) {
   const courseService = deps.courseService ?? new CourseService();
   const lessonService = deps.lessonService ?? new LessonService();
   const videoService = deps.videoService ?? new VideoService();
   const telegramService = deps.telegramService ?? new TelegramService();
+  const accountApprovalService =
+    deps.accountApprovalService ?? new AccountApprovalService();
+  const studentManagementService =
+    deps.studentManagementService ?? new StudentManagementService();
+  const certificateService =
+    deps.certificateService ?? new CertificateService();
+  const assessmentService =
+    deps.assessmentService ?? new AssessmentService(lessonService);
 
   const router = new Hono<AppBindings>();
 
-  async function buildStudentSummaries(
-    adminSupabase: ReturnType<SupabaseClientFactory['createAdminClient']>,
-  ): Promise<{
-    students: AdminStudentSummary[];
-    primaryCourse: Course | null;
-    totalLessons: number;
-  }> {
-    const [profilesRes, coursesRes, enrollmentsRes, progressRes, telegramRes] =
-      await Promise.all([
-        adminSupabase
-          .from('profiles')
-          .select('id, full_name, email, phone_number, role, created_at, updated_at')
-          .eq('role', 'student')
-          .order('created_at', { ascending: false })
-          .returns<Profile[]>(),
-        adminSupabase
-          .from('courses')
-          .select('id, title, description, thumbnail_url, published, created_at, updated_at')
-          .order('created_at', { ascending: true })
-          .returns<Course[]>(),
-        adminSupabase
-          .from('enrollments')
-          .select('id, student_id, course_id, status, enrolled_at, completed_at')
-          .returns<Enrollment[]>(),
-        adminSupabase
-          .from('lesson_progress')
-          .select(
-            'id, student_id, lesson_id, progress_percentage, watched_seconds, completed, last_watched_at, completed_at',
-          )
-          .returns<LessonProgress[]>(),
-        adminSupabase
-          .from('telegram_access')
-          .select(
-            'id, student_id, course_id, telegram_user_id, invitation_link, invitation_status, granted_at, expires_at, joined_at, revoked_at, created_at',
-          )
-          .returns<TelegramAccess[]>(),
-      ]);
-
-    if (profilesRes.error) {
-      throw new AppError(
-        'Failed to retrieve students',
-        'INTERNAL_ERROR',
-        500,
-        profilesRes.error.message,
-      );
-    }
-
-    const courses = coursesRes.data ?? [];
-    const primaryCourse = courses.find((c) => c.published) ?? courses[0] ?? null;
-
-    let publishedLessonIds = new Set<string>();
-    if (primaryCourse) {
-      const { data: lessons } = await adminSupabase
-        .from('lessons')
-        .select('id')
-        .eq('course_id', primaryCourse.id)
-        .eq('published', true)
-        .returns<Pick<Lesson, 'id'>[]>();
-      publishedLessonIds = new Set((lessons ?? []).map((l) => l.id));
-    }
-
-    const totalLessons = publishedLessonIds.size;
-    const enrollments = enrollmentsRes.data ?? [];
-    const progressRows = progressRes.data ?? [];
-    const telegramRows = telegramRes.data ?? [];
-
-    const students: AdminStudentSummary[] = (profilesRes.data ?? []).map((profile) => {
-      const studentEnrollment = primaryCourse
-        ? enrollments.find(
-            (e) => e.student_id === profile.id && e.course_id === primaryCourse.id,
-          )
-        : enrollments.find((e) => e.student_id === profile.id);
-
-      const studentProgress = progressRows.filter(
-        (p) =>
-          p.student_id === profile.id &&
-          (publishedLessonIds.size === 0 || publishedLessonIds.has(p.lesson_id)),
-      );
-
-      const completedLessons = studentProgress.filter((p) => p.completed).length;
-      const progressPercentage =
-        totalLessons > 0 ? Math.round((completedLessons / totalLessons) * 100) : 0;
-
-      const lastWatched =
-        studentProgress
-          .map((p) => p.last_watched_at)
-          .filter((v): v is string => Boolean(v))
-          .sort()
-          .pop() ?? null;
-
-      const studentTelegram = primaryCourse
-        ? telegramRows.find(
-            (t) => t.student_id === profile.id && t.course_id === primaryCourse.id,
-          )
-        : telegramRows.find((t) => t.student_id === profile.id);
-
-      return {
-        ...profile,
-        course_id: studentEnrollment?.course_id ?? primaryCourse?.id ?? null,
-        enrollment_status: studentEnrollment?.status ?? null,
-        completed_lessons: completedLessons,
-        total_lessons: totalLessons,
-        progress_percentage: progressPercentage,
-        telegram_status: studentTelegram?.invitation_status ?? 'locked',
-        last_watched_at: lastWatched,
-      };
-    });
-
-    return { students, primaryCourse, totalLessons };
-  }
-
   // -------------------------------------------------------------------------
-  // Overview
+  // Overview & Real Analytics
   // -------------------------------------------------------------------------
   router.get('/overview', async (c) => {
     const adminSupabase = supabaseFactory.createAdminClient(c.env);
-    const { students, primaryCourse, totalLessons } =
-      await buildStudentSummaries(adminSupabase);
-
-    const totalStudents = students.length;
-    const completedCourses = students.filter(
-      (s) => s.enrollment_status === 'completed',
-    ).length;
-    const currentlyLearning = students.filter(
-      (s) => s.enrollment_status === 'active',
-    ).length;
+    const overview = await studentManagementService.getAdminOverview(adminSupabase);
 
     return ok(
       c,
-      {
-        total_students: totalStudents,
-        completed_courses: completedCourses,
-        currently_learning: currentlyLearning,
-        course_title: primaryCourse?.title ?? null,
-        course_id: primaryCourse?.id ?? null,
-        total_lessons: totalLessons,
-        recent_students: students.slice(0, 5),
-      },
+      overview,
       'Admin overview retrieved successfully',
     );
   });
 
   // -------------------------------------------------------------------------
-  // Students
+  // Account Approval Management (Super Admin only)
+  // -------------------------------------------------------------------------
+  router.get('/accounts', superAdminMiddleware, async (c) => {
+    const query = accountListQuerySchema.parse({
+      status: c.req.query('status') || undefined,
+      search: c.req.query('search') || undefined,
+    });
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const result = await accountApprovalService.listAccounts(adminSupabase, query);
+    return ok(c, result, 'Accounts retrieved successfully');
+  });
+
+  router.get('/accounts/:userId', superAdminMiddleware, async (c) => {
+    const userId = uuidSchema.parse(c.req.param('userId'));
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const detail = await accountApprovalService.getAccountDetail(
+      adminSupabase,
+      userId,
+    );
+    return ok(c, detail, 'Account details retrieved successfully');
+  });
+
+  router.post('/accounts/:userId/approve', superAdminMiddleware, async (c) => {
+    const userId = uuidSchema.parse(c.req.param('userId'));
+    const rawBody = await c.req.text();
+    const parsed = rawBody.trim()
+      ? accountActionSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawBody);
+            } catch {
+              throw badRequest('Request body must be valid JSON');
+            }
+          })(),
+        )
+      : {};
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const result = await accountApprovalService.approveAccount(
+      adminSupabase,
+      authUser,
+      userId,
+      parsed.reason,
+    );
+    return ok(c, result, 'Account approved successfully');
+  });
+
+  router.post('/accounts/:userId/reject', superAdminMiddleware, async (c) => {
+    const userId = uuidSchema.parse(c.req.param('userId'));
+    const rawBody = await c.req.text();
+    const parsed = rawBody.trim()
+      ? accountActionSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawBody);
+            } catch {
+              throw badRequest('Request body must be valid JSON');
+            }
+          })(),
+        )
+      : {};
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const result = await accountApprovalService.rejectAccount(
+      adminSupabase,
+      authUser,
+      userId,
+      parsed.reason,
+    );
+    return ok(c, result, 'Account rejected successfully');
+  });
+
+  router.post('/accounts/:userId/suspend', superAdminMiddleware, async (c) => {
+    const userId = uuidSchema.parse(c.req.param('userId'));
+    const rawBody = await c.req.text();
+    const parsed = rawBody.trim()
+      ? accountActionSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawBody);
+            } catch {
+              throw badRequest('Request body must be valid JSON');
+            }
+          })(),
+        )
+      : {};
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const result = await accountApprovalService.suspendAccount(
+      adminSupabase,
+      authUser,
+      userId,
+      parsed.reason,
+    );
+    return ok(c, result, 'Account suspended successfully');
+  });
+
+  router.post('/accounts/:userId/reactivate', superAdminMiddleware, async (c) => {
+    const userId = uuidSchema.parse(c.req.param('userId'));
+    const rawBody = await c.req.text();
+    const parsed = rawBody.trim()
+      ? accountActionSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawBody);
+            } catch {
+              throw badRequest('Request body must be valid JSON');
+            }
+          })(),
+        )
+      : {};
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const result = await accountApprovalService.reactivateAccount(
+      adminSupabase,
+      authUser,
+      userId,
+      parsed.reason,
+    );
+    return ok(c, result, 'Account reactivated successfully');
+  });
+
+  // -------------------------------------------------------------------------
+  // Students (Comprehensive Directory, Detail & Safe Deletion)
   // -------------------------------------------------------------------------
   router.get('/students', async (c) => {
+    const includeDeleted = c.req.query('include_deleted') === 'true';
     const adminSupabase = supabaseFactory.createAdminClient(c.env);
-    const { students } = await buildStudentSummaries(adminSupabase);
+    const { students } = await studentManagementService.buildExpandedStudents(
+      adminSupabase,
+      { includeDeleted },
+    );
     return ok(c, students, 'Students retrieved successfully');
   });
 
   router.get('/students/:studentId', async (c) => {
     const studentId = uuidSchema.parse(c.req.param('studentId'));
     const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const detail = await studentManagementService.getStudentDetail(
+      adminSupabase,
+      studentId,
+    );
+    return ok(c, detail, 'Student details retrieved successfully');
+  });
 
-    const { data: student, error } = await adminSupabase
-      .from('profiles')
-      .select('id, full_name, email, phone_number, role, created_at, updated_at')
-      .eq('id', studentId)
-      .maybeSingle<Profile>();
+  router.delete('/students/:studentId', async (c) => {
+    const studentId = uuidSchema.parse(c.req.param('studentId'));
+    const rawBody = await c.req.text();
+    const parsed = rawBody.trim()
+      ? deleteStudentSchema.parse(
+          (() => {
+            try {
+              return JSON.parse(rawBody);
+            } catch {
+              throw badRequest('Request body must be valid JSON');
+            }
+          })(),
+        )
+      : { mode: 'soft' as const };
 
-    if (error) {
-      throw new AppError(
-        'Failed to retrieve student',
-        'INTERNAL_ERROR',
-        500,
-        error.message,
-      );
-    }
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
 
-    if (!student) {
-      throw notFound('Student not found');
-    }
-
-    const { data: enrollments } = await adminSupabase
-      .from('enrollments')
-      .select('id, student_id, course_id, status, enrolled_at, completed_at')
-      .eq('student_id', studentId)
-      .returns<Enrollment[]>();
-
-    const { data: telegramAccess } = await adminSupabase
-      .from('telegram_access')
-      .select(
-        'id, student_id, course_id, telegram_user_id, invitation_link, invitation_status, granted_at, expires_at, joined_at, revoked_at, created_at',
-      )
-      .eq('student_id', studentId)
-      .returns<TelegramAccess[]>();
+    const result = await studentManagementService.deleteStudent(
+      adminSupabase,
+      authUser,
+      studentId,
+      parsed,
+    );
 
     return ok(
       c,
-      {
-        profile: student,
-        enrollments: enrollments ?? [],
-        telegram_access: telegramAccess ?? [],
-      },
-      'Student details retrieved successfully',
+      result,
+      result.deletion_mode === 'permanent'
+        ? 'Student account permanently deleted'
+        : 'Student account deactivated and sessions revoked',
     );
   });
 
@@ -640,6 +661,7 @@ export function createAdminRoutes(
       mux_asset_id: null,
       mux_playback_id: null,
       video_id: null,
+      duration_seconds: 0,
       video_status: 'none',
       video_error_message: null,
       video_aspect_ratio: null,
@@ -656,6 +678,222 @@ export function createAdminRoutes(
     const metadata = await videoService.getAssetMetadata(c.env, assetId);
     return ok(c, metadata, 'Mux asset metadata retrieved successfully');
   });
+
+  // -------------------------------------------------------------------------
+  // Lesson Assessments Management & Analytics
+  // -------------------------------------------------------------------------
+  router.get('/assessments/settings', async (c) => {
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const settings = await assessmentService.getGlobalSettings(
+      adminSupabase,
+      c.env,
+    );
+    return ok(c, settings, 'Assessment settings retrieved successfully');
+  });
+
+  router.put('/assessments/settings', superAdminMiddleware, async (c) => {
+    const body = await c.req.json().catch(() => {
+      throw badRequest('Request body must be valid JSON');
+    });
+    const parsed = updateAssessmentSettingsSchema.parse(body);
+    const authUser = c.get('authUser');
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const updated = await assessmentService.updateGlobalSettings(
+      adminSupabase,
+      c.env,
+      authUser,
+      parsed,
+    );
+    return ok(c, updated, 'Assessment settings updated successfully');
+  });
+
+  router.get('/assessments/analytics', async (c) => {
+    const courseId = c.req.query('course_id')
+      ? uuidSchema.parse(c.req.query('course_id'))
+      : undefined;
+    const moduleId = c.req.query('module_id')
+      ? uuidSchema.parse(c.req.query('module_id'))
+      : undefined;
+    const lessonId = c.req.query('lesson_id')
+      ? uuidSchema.parse(c.req.query('lesson_id'))
+      : undefined;
+    const studentId = c.req.query('student_id')
+      ? uuidSchema.parse(c.req.query('student_id'))
+      : undefined;
+
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const analytics = await assessmentService.getAdminAssessmentAnalytics(
+      adminSupabase,
+      {
+        course_id: courseId,
+        module_id: moduleId,
+        lesson_id: lessonId,
+        student_id: studentId,
+      },
+    );
+    return ok(c, analytics, 'Assessment analytics retrieved successfully');
+  });
+
+  router.get('/assessments/lessons/:lessonId', async (c) => {
+    const lessonId = uuidSchema.parse(c.req.param('lessonId'));
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+    const detail = await assessmentService.getAdminLessonAssessment(
+      adminSupabase,
+      c.env,
+      lessonId,
+    );
+    return ok(c, detail, 'Lesson assessment retrieved successfully');
+  });
+
+  router.put('/assessments/lessons/:lessonId', async (c) => {
+    const lessonId = uuidSchema.parse(c.req.param('lessonId'));
+    const body = await c.req.json().catch(() => {
+      throw badRequest('Request body must be valid JSON');
+    });
+    const parsed = upsertLessonAssessmentSchema.parse(body);
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const saved = await assessmentService.upsertLessonAssessment(
+      adminSupabase,
+      lessonId,
+      parsed,
+    );
+    return ok(c, saved, 'Lesson assessment details saved successfully');
+  });
+
+  router.post('/assessments/lessons/:lessonId/questions', async (c) => {
+    const lessonId = uuidSchema.parse(c.req.param('lessonId'));
+    const body = await c.req.json().catch(() => {
+      throw badRequest('Request body must be valid JSON');
+    });
+    const parsed = assessmentQuestionInputSchema.parse(body);
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const created = await assessmentService.createQuestion(
+      adminSupabase,
+      lessonId,
+      parsed,
+    );
+    return ok(c, created, 'Assessment question created successfully', 201);
+  });
+
+  router.put('/assessments/questions/:questionId', async (c) => {
+    const questionId = uuidSchema.parse(c.req.param('questionId'));
+    const body = await c.req.json().catch(() => {
+      throw badRequest('Request body must be valid JSON');
+    });
+    const parsed = assessmentQuestionInputSchema.parse(body);
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const updated = await assessmentService.updateQuestion(
+      adminSupabase,
+      questionId,
+      parsed,
+    );
+    return ok(c, updated, 'Assessment question updated successfully');
+  });
+
+  router.delete('/assessments/questions/:questionId', async (c) => {
+    const questionId = uuidSchema.parse(c.req.param('questionId'));
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const result = await assessmentService.deleteQuestion(
+      adminSupabase,
+      questionId,
+    );
+    return ok(c, result, 'Assessment question deleted successfully');
+  });
+
+  router.patch('/assessments/lessons/:lessonId/publish', async (c) => {
+    const lessonId = uuidSchema.parse(c.req.param('lessonId'));
+    const body = await c.req.json().catch(() => {
+      throw badRequest('Request body must be valid JSON');
+    });
+    const parsed = publishAssessmentSchema.parse(body);
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const updated = await assessmentService.setAssessmentPublished(
+      adminSupabase,
+      lessonId,
+      parsed.published,
+    );
+    return ok(
+      c,
+      updated,
+      updated.published
+        ? 'Lesson assessment published successfully'
+        : 'Lesson assessment unpublished',
+    );
+  });
+
+  // -------------------------------------------------------------------------
+  // Issued Certificates Management
+  // -------------------------------------------------------------------------
+  router.get('/certificates', async (c) => {
+    const search = c.req.query('search') || undefined;
+    const rawStatus = c.req.query('status');
+    const status =
+      rawStatus === 'active' || rawStatus === 'revoked' ? rawStatus : 'all';
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const certificates = await certificateService.listAdminCertificates(
+      adminSupabase,
+      { search, status },
+    );
+    return ok(c, certificates, 'Issued certificates retrieved successfully');
+  });
+
+  router.get('/certificates/:certificateId/download', async (c) => {
+    const certificateId = uuidSchema.parse(c.req.param('certificateId'));
+    const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+    const { pdf, filename } = await certificateService.renderAdminCertificatePdf(
+      adminSupabase,
+      certificateId,
+      c.env.FRONTEND_URL,
+    );
+
+    return new Response(pdf, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="${filename}"`,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  });
+
+  router.post(
+    '/certificates/:certificateId/revoke',
+    superAdminMiddleware,
+    async (c) => {
+      const certificateId = uuidSchema.parse(c.req.param('certificateId'));
+      const rawBody = await c.req.text();
+      const parsed = rawBody.trim()
+        ? revokeCertificateSchema.parse(
+            (() => {
+              try {
+                return JSON.parse(rawBody);
+              } catch {
+                throw badRequest('Request body must be valid JSON');
+              }
+            })(),
+          )
+        : {};
+      const authUser = c.get('authUser');
+      const adminSupabase = supabaseFactory.createAdminClient(c.env);
+
+      const revoked = await certificateService.revokeCertificate(
+        adminSupabase,
+        authUser,
+        certificateId,
+        parsed.reason,
+      );
+      return ok(c, revoked, 'Certificate revoked successfully');
+    },
+  );
 
   // -------------------------------------------------------------------------
   // Telegram Access Administration

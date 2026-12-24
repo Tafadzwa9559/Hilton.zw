@@ -193,12 +193,14 @@ describe('Full End-to-End Integration: OpenAPI, Student Journey, Admin APIs & Fr
       studentCall(`/api/lessons/${IDS.lesson2}`),
     ).rejects.toMatchObject({ code: 'LESSON_LOCKED', status: 403 });
 
-    // 5. Watch & complete all 3 lessons sequentially via start -> heartbeats -> complete
-    let lastCompletion: {
+    // 5. Watch video (>= 90%) AND pass compulsory 10-question assessment for all 3 lessons sequentially
+    let lastAssessmentResult: {
+      passed: boolean;
       course_completion: {
         course_completed: boolean;
         telegram_access: { invitation_link: string | null; invitation_status: string } | null;
-      };
+        certificate?: { certificate_code: string } | null;
+      } | null;
     } | null = null;
 
     for (const lessonId of [IDS.lesson1, IDS.lesson2, IDS.lesson3]) {
@@ -243,7 +245,7 @@ describe('Full End-to-End Integration: OpenAPI, Student Journey, Admin APIs & Fr
         },
       });
 
-      lastCompletion = await studentCall('/api/progress/complete', {
+      await studentCall('/api/progress/complete', {
         method: 'POST',
         body: {
           lesson_id: lessonId,
@@ -251,16 +253,42 @@ describe('Full End-to-End Integration: OpenAPI, Student Journey, Admin APIs & Fr
           session_token: started.session_token,
         },
       });
+
+      // Start and pass compulsory 10-question assessment
+      const quizStart = await studentCall<{
+        attempt_id: string;
+        questions: Array<{
+          id: string;
+          options: Array<{ id: string; option_label: string }>;
+        }>;
+      }>(`/api/assessments/lessons/${lessonId}/start`, { method: 'POST' });
+
+      lastAssessmentResult = await studentCall(
+        `/api/assessments/attempts/${quizStart.attempt_id}/submit`,
+        {
+          method: 'POST',
+          body: {
+            answers: quizStart.questions.map((q) => ({
+              question_id: q.id,
+              selected_option_id: q.options.find((o) => o.option_label === 'B')!.id,
+            })),
+          },
+        },
+      );
+      expect(lastAssessmentResult?.passed).toBe(true);
     }
 
-    // 6. Final lesson completes course and provisions single-use Telegram invite
-    expect(lastCompletion?.course_completion.course_completed).toBe(true);
+    // 6. Final lesson assessment completes course, provisions single-use Telegram invite, and issues certificate
+    expect(lastAssessmentResult?.course_completion?.course_completed).toBe(true);
     expect(
-      lastCompletion?.course_completion.telegram_access?.invitation_status,
+      lastAssessmentResult?.course_completion?.telegram_access?.invitation_status,
     ).toBe('issued');
     expect(
-      lastCompletion?.course_completion.telegram_access?.invitation_link,
+      lastAssessmentResult?.course_completion?.telegram_access?.invitation_link,
     ).toBe('https://t.me/+hiltonInvite1');
+    expect(
+      lastAssessmentResult?.course_completion?.certificate?.certificate_code,
+    ).toMatch(/^HZ-\d{4}-[0-9A-F]{8}$/);
 
     // 7. Student retrieves Telegram status and sees authorized link
     const tgStatus = await studentCall<{

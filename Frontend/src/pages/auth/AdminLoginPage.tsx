@@ -1,14 +1,20 @@
 import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { LogOut, Mail, ShieldCheck } from 'lucide-react';
+import { KeyRound, LogOut, Mail, ShieldCheck } from 'lucide-react';
 import { Container } from '../../components/layout/Container';
 import { Card } from '../../components/ui/Card';
 import { Input } from '../../components/ui/Input';
 import { PasswordInput } from '../../components/ui/PasswordInput';
 import { Button, ButtonLink } from '../../components/ui/Button';
 import { StatusAlert } from '../../components/common/StateBanner';
+import { InitAdminPasscodeDialog } from '../../components/auth/InitAdminPasscodeDialog';
 import { useAuth } from '../../context/AuthContext';
 import { isAdminRole } from '../../types/api';
+import {
+  AccountStatusError,
+  isAccountApproved,
+  PortalRoleMismatchError,
+} from '../../utils/portalAuth';
 import { validateEmail } from '../../utils/validation';
 import { useDocumentTitle } from '../../hooks/useDocumentTitle';
 
@@ -17,6 +23,7 @@ export function AdminLoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const {
+    user,
     session,
     profile,
     isLoading,
@@ -26,6 +33,8 @@ export function AdminLoginPage() {
     isConfigured,
     sessionExpired,
     clearSessionExpired,
+    accountBlockNotice,
+    clearAccountBlockNotice,
   } = useAuth();
 
   const redirectFrom =
@@ -35,16 +44,25 @@ export function AdminLoginPage() {
   const [password, setPassword] = useState('');
   const [errors, setErrors] = useState<{ email?: string; password?: string }>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [redirectHintPath, setRedirectHintPath] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   const [showResetForm, setShowResetForm] = useState(false);
   const [resetMessage, setResetMessage] = useState<string | null>(null);
   const [isSendingReset, setIsSendingReset] = useState(false);
+  const [showInitDialog, setShowInitDialog] = useState(false);
 
-  // Already signed in as an admin -> go straight to Admin Console.
-  if (!isLoading && session && isAdminRole(profile?.role)) {
+  // Already signed in as an approved admin -> go straight to Admin Console.
+  if (
+    !isLoading &&
+    session &&
+    isAdminRole(profile?.role) &&
+    isAccountApproved(profile, Boolean(user?.email_confirmed_at))
+  ) {
     const target =
-      redirectFrom && redirectFrom.startsWith('/admin') && redirectFrom !== '/admin/login'
+      redirectFrom &&
+      redirectFrom.startsWith('/admin') &&
+      redirectFrom !== '/admin/login'
         ? redirectFrom
         : '/admin';
     return <Navigate to={target} replace />;
@@ -66,30 +84,37 @@ export function AdminLoginPage() {
 
     setIsSubmitting(true);
     setSubmitError(null);
+    setRedirectHintPath(null);
     clearSessionExpired();
+    clearAccountBlockNotice();
 
     try {
-      const signedInProfile = await signIn(email, password);
-
-      if (!isAdminRole(signedInProfile?.role)) {
-        await signOut();
-        setSubmitError(
-          'This account does not have administrator privileges. Students must sign in on the Student Login page.',
-        );
-        return;
-      }
+      await signIn(email, password, 'admin');
 
       const target =
-        redirectFrom && redirectFrom.startsWith('/admin') && redirectFrom !== '/admin/login'
+        redirectFrom &&
+        redirectFrom.startsWith('/admin') &&
+        redirectFrom !== '/admin/login'
           ? redirectFrom
           : '/admin';
       navigate(target, { replace: true });
     } catch (err) {
-      setSubmitError(
-        err instanceof Error
-          ? err.message
-          : 'Invalid administrator credentials. Please try again.',
-      );
+      if (err instanceof PortalRoleMismatchError) {
+        setSubmitError(err.message);
+        setRedirectHintPath(err.redirectPath);
+      } else if (err instanceof AccountStatusError) {
+        if (err.accountStatus === 'pending_approval') {
+          navigate('/pending-approval', { replace: true });
+          return;
+        }
+        setSubmitError(err.message);
+      } else {
+        setSubmitError(
+          err instanceof Error
+            ? err.message
+            : 'Invalid administrator credentials. Please try again.',
+        );
+      }
     } finally {
       setIsSubmitting(false);
     }
@@ -123,7 +148,9 @@ export function AdminLoginPage() {
     }
   };
 
-  const isSignedInAsStudent = Boolean(!isLoading && session && !isAdminRole(profile?.role));
+  const isSignedInAsStudent = Boolean(
+    !isLoading && session && !isAdminRole(profile?.role),
+  );
 
   return (
     <div className="py-8 sm:py-14 lg:py-16">
@@ -158,12 +185,23 @@ export function AdminLoginPage() {
             />
           )}
 
+          {accountBlockNotice && !submitError && (
+            <StatusAlert
+              tone={
+                accountBlockNotice.status === 'pending_verification'
+                  ? 'info'
+                  : 'error'
+              }
+              message={accountBlockNotice.message}
+            />
+          )}
+
           <Card padding="lg" className="space-y-5 border-[#CBD5E1]">
             {isSignedInAsStudent ? (
               <div className="space-y-4">
                 <StatusAlert
                   tone="info"
-                  message="You are currently signed in with a student account. Sign out first to log into the Admin Console with an administrator account."
+                  message="You are currently signed in with a student account. Student accounts cannot access the Admin Console. Sign out first to sign in with an administrator account."
                 />
                 <div className="flex flex-col gap-2.5">
                   <Button
@@ -181,7 +219,21 @@ export function AdminLoginPage() {
               </div>
             ) : (
               <>
-                {submitError && <StatusAlert tone="error" message={submitError} />}
+                {submitError && (
+                  <div className="space-y-2">
+                    <StatusAlert tone="error" message={submitError} />
+                    {redirectHintPath && (
+                      <p className="text-center text-xs text-[#64748B]">
+                        <Link
+                          to={redirectHintPath}
+                          className="font-semibold text-[#2563EB] hover:text-[#1E40AF] underline underline-offset-2"
+                        >
+                          Go to Student Login →
+                        </Link>
+                      </p>
+                    )}
+                  </div>
+                )}
                 {resetMessage && (
                   <StatusAlert tone="success" message={resetMessage} />
                 )}
@@ -203,7 +255,10 @@ export function AdminLoginPage() {
                       if (errors.email) {
                         setErrors((prev) => ({ ...prev, email: undefined }));
                       }
-                      if (submitError) setSubmitError(null);
+                      if (submitError) {
+                        setSubmitError(null);
+                        setRedirectHintPath(null);
+                      }
                     }}
                     error={errors.email}
                     leftIcon={<Mail className="h-4 w-4" />}
@@ -221,7 +276,10 @@ export function AdminLoginPage() {
                       if (errors.password) {
                         setErrors((prev) => ({ ...prev, password: undefined }));
                       }
-                      if (submitError) setSubmitError(null);
+                      if (submitError) {
+                        setSubmitError(null);
+                        setRedirectHintPath(null);
+                      }
                     }}
                     error={errors.password}
                     required
@@ -262,7 +320,10 @@ export function AdminLoginPage() {
                       size="md"
                       isLoading={isSubmitting}
                     >
-                      <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <ShieldCheck
+                        className="h-4 w-4 shrink-0"
+                        aria-hidden="true"
+                      />
                       Sign In to Admin Console
                     </Button>
                   </div>
@@ -271,16 +332,18 @@ export function AdminLoginPage() {
             )}
           </Card>
 
-          <div className="space-y-2 text-center text-sm text-[#64748B]">
-            <p>
-              First-time setup?{' '}
-              <Link
-                to="/setup/super-admin"
-                className="font-semibold text-[#2563EB] hover:text-[#1E40AF] transition-colors"
+          <div className="space-y-3 text-center text-sm text-[#64748B]">
+            <div className="flex flex-col items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setShowInitDialog(true)}
               >
-                Initialize Super Admin
-              </Link>
-            </p>
+                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Initialize Admin
+              </Button>
+            </div>
             <p>
               Looking for student courses?{' '}
               <Link
@@ -293,6 +356,17 @@ export function AdminLoginPage() {
           </div>
         </div>
       </Container>
+
+      <InitAdminPasscodeDialog
+        open={showInitDialog}
+        onClose={() => setShowInitDialog(false)}
+        onVerified={() => {
+          setShowInitDialog(false);
+          navigate('/setup/super-admin', {
+            state: { passcodeVerified: true },
+          });
+        }}
+      />
     </div>
   );
 }

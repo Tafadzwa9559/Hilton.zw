@@ -1,10 +1,10 @@
 import { Link, Outlet, useNavigate } from 'react-router-dom';
 import {
+  Award,
   BookOpen,
   LayoutDashboard,
   LogOut,
   Menu,
-  ShieldCheck,
   User,
 } from 'lucide-react';
 import {
@@ -15,7 +15,6 @@ import {
 import { BrandLogo } from '../components/common/BrandLogo';
 import { StudentAvatar } from '../components/common/StudentAvatar';
 import { useAuth } from '../context/AuthContext';
-import { isAdminRole } from '../types/api';
 import {
   useCollapsibleSidebar,
   useMobileMenu,
@@ -37,6 +36,12 @@ const STUDENT_NAV_ITEMS: SidebarNavItem[] = [
     icon: BookOpen,
   },
   {
+    label: 'My Certificates',
+    shortLabel: 'Certs',
+    to: '/certificates',
+    icon: Award,
+  },
+  {
     label: 'Profile',
     shortLabel: 'Profile',
     to: '/profile',
@@ -55,13 +60,7 @@ export function StudentLayout() {
       ? profile.full_name.trim()
       : '';
   const displayName = cleanFullName || 'Student';
-  const isAdmin = isAdminRole(profile?.role);
-  const roleLabel =
-    profile?.role === 'super_admin'
-      ? 'Super Admin'
-      : profile?.role === 'admin'
-        ? 'Administrator'
-        : 'Student Account';
+  const roleLabel = 'Student Account';
 
   const handleSignOut = async () => {
     close();
@@ -89,17 +88,6 @@ export function StudentLayout() {
         </div>
       </Link>
 
-      {isAdmin && (
-        <Link
-          to="/admin"
-          onClick={close}
-          className="flex min-h-[40px] items-center gap-2.5 rounded-lg bg-[#EFF6FF] px-2.5 py-2 text-xs font-medium text-[#1E40AF] hover:bg-[#DBEAFE] transition-colors"
-        >
-          <ShieldCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Admin Console
-        </Link>
-      )}
-
       <button
         type="button"
         onClick={() => void handleSignOut()}
@@ -121,17 +109,6 @@ export function StudentLayout() {
       >
         <StudentAvatar name={displayName} size="sm" />
       </Link>
-
-      {isAdmin && (
-        <Link
-          to="/admin"
-          title="Admin Console"
-          aria-label="Admin Console"
-          className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-[#EFF6FF] text-[#1E40AF] hover:bg-[#DBEAFE] transition-colors"
-        >
-          <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-        </Link>
-      )}
 
       <button
         type="button"

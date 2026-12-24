@@ -8,7 +8,6 @@ import { PasswordInput } from '../../components/ui/PasswordInput';
 import { Button, ButtonLink } from '../../components/ui/Button';
 import { StatusAlert } from '../../components/common/StateBanner';
 import { useAuth } from '../../context/AuthContext';
-import { courseApi } from '../../services/api';
 import {
   validateEmail,
   validateFullName,
@@ -97,17 +96,9 @@ export function RegisterPage() {
         return;
       }
 
-      // Automatically enrol new student into the published Forex course.
-      try {
-        const courses = await courseApi.listCourses();
-        if (courses[0]) {
-          await courseApi.enroll(courses[0].id);
-        }
-      } catch {
-        // Dashboard will also ensure enrolment if this step is interrupted.
-      }
-
-      navigate('/dashboard', { replace: true });
+      // Email verification alone never grants platform access; new accounts
+      // must still be reviewed and approved by a Super Admin.
+      navigate('/pending-approval', { replace: true });
     } catch (err) {
       setSubmitError(
         err instanceof Error
@@ -155,13 +146,20 @@ export function RegisterPage() {
                     Verify your email address
                   </h2>
                   <p className="text-sm leading-relaxed text-[#64748B]">
-                    We have sent a confirmation link to{' '}
+                    We have sent a verification link to{' '}
                     <span className="font-medium text-[#0F172A] break-all">
                       {confirmationEmail}
                     </span>
-                    . Confirm your email and then sign in to begin the Forex
-                    Trading Foundations course.
+                    . Please verify your email address first. After verification,
+                    your account will enter review and await Super Admin approval
+                    before platform access is enabled.
                   </p>
+                </div>
+
+                <div className="rounded-lg border border-[#BFDBFE] bg-[#EFF6FF] p-3 text-left text-xs text-[#1E40AF] space-y-1">
+                  <p className="font-semibold">Two-step activation required:</p>
+                  <p>1. Confirm your email address using the link we sent.</p>
+                  <p>2. Wait for a Super Admin to approve your account.</p>
                 </div>
 
                 <div className="space-y-2.5 pt-2">

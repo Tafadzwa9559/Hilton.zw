@@ -55,6 +55,41 @@ interface ActiveUploadState {
   uploadHandle: MuxUploadHandle;
 }
 
+/**
+ * Automatically extracts exact video duration (in seconds) from a locally
+ * selected video file via HTML5 media metadata. Mux's authoritative processed
+ * duration subsequently updates the lesson once transcoding finishes.
+ */
+function detectLocalVideoDurationSeconds(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+
+    const cleanup = () => {
+      URL.revokeObjectURL(url);
+      video.removeAttribute('src');
+      video.load();
+    };
+
+    video.onloadedmetadata = () => {
+      const dur =
+        Number.isFinite(video.duration) && video.duration > 0
+          ? Math.max(1, Math.round(video.duration))
+          : 0;
+      cleanup();
+      resolve(dur);
+    };
+
+    video.onerror = () => {
+      cleanup();
+      resolve(0);
+    };
+
+    video.src = url;
+  });
+}
+
 function getVideoStatusBadge(status: ApiVideoProcessingStatus): {
   label: string;
   tone: 'success' | 'primary' | 'amber' | 'neutral';
@@ -111,10 +146,11 @@ export function AdminCoursesPage() {
   const [newLessonTitle, setNewLessonTitle] = useState('');
   const [newLessonModuleId, setNewLessonModuleId] = useState('');
   const [newLessonOrder, setNewLessonOrder] = useState('1');
-  const [newLessonDurationMinutes, setNewLessonDurationMinutes] = useState('15');
   const [newLessonDescription, setNewLessonDescription] = useState('');
   const [newLessonPublished, setNewLessonPublished] = useState(false);
   const [newLessonVideoFile, setNewLessonVideoFile] = useState<File | null>(null);
+  const [detectedNewDurationSeconds, setDetectedNewDurationSeconds] =
+    useState<number>(0);
   const [formError, setFormError] = useState<string | null>(null);
 
   // Edit Lesson state
@@ -122,7 +158,6 @@ export function AdminCoursesPage() {
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editModuleId, setEditModuleId] = useState('');
-  const [editDurationMinutes, setEditDurationMinutes] = useState('15');
   const [isSavingLessonEdit, setIsSavingLessonEdit] = useState(false);
 
   // Active Direct Upload (Browser -> Mux directly via UpChunk)
@@ -326,6 +361,13 @@ export function AdminCoursesPage() {
       setAlert(null);
 
       try {
+        const localDurationSeconds = await detectLocalVideoDurationSeconds(file);
+        if (localDurationSeconds > 0 && localDurationSeconds !== lesson.duration_seconds) {
+          void adminApi
+            .updateLesson(lesson.id, { duration_seconds: localDurationSeconds })
+            .catch(() => undefined);
+        }
+
         const directUpload = await adminApi.createMuxUpload({
           lesson_id: lesson.id,
           cors_origin: window.location.origin,
@@ -336,6 +378,10 @@ export function AdminCoursesPage() {
             item.id === lesson.id
               ? {
                   ...item,
+                  duration_seconds:
+                    localDurationSeconds > 0
+                      ? localDurationSeconds
+                      : item.duration_seconds,
                   mux_upload_id: directUpload.upload_id,
                   mux_asset_id: null,
                   mux_playback_id: null,
@@ -434,15 +480,10 @@ export function AdminCoursesPage() {
     if (!course) return;
 
     const trimmedTitle = newLessonTitle.trim();
-    const durationMin = Number(newLessonDurationMinutes);
     const seqOrder = Number(newLessonOrder);
 
     if (trimmedTitle.length < 3) {
       setFormError('Lesson title must be at least 3 characters.');
-      return;
-    }
-    if (!Number.isFinite(durationMin) || durationMin <= 0) {
-      setFormError('Enter a valid estimated duration in minutes.');
       return;
     }
     if (!Number.isInteger(seqOrder) || seqOrder < 1) {
@@ -455,12 +496,19 @@ export function AdminCoursesPage() {
     setAlert(null);
 
     try {
+      const detectedSeconds =
+        detectedNewDurationSeconds > 0
+          ? detectedNewDurationSeconds
+          : newLessonVideoFile
+            ? await detectLocalVideoDurationSeconds(newLessonVideoFile)
+            : 0;
+
       const created = await adminApi.createLesson({
         course_id: course.id,
         module_id: newLessonModuleId || null,
         title: trimmedTitle,
         description: newLessonDescription.trim(),
-        duration_seconds: Math.round(durationMin * 60),
+        duration_seconds: detectedSeconds,
         sequence_number: seqOrder,
         published: newLessonPublished,
       });
@@ -473,7 +521,7 @@ export function AdminCoursesPage() {
       const fileToUpload = newLessonVideoFile;
       setNewLessonTitle('');
       setNewLessonDescription('');
-      setNewLessonDurationMinutes('15');
+      setDetectedNewDurationSeconds(0);
       setNewLessonOrder(
         String(nextList.reduce((m, l) => Math.max(m, l.sequence_number), 0) + 1),
       );
@@ -504,7 +552,6 @@ export function AdminCoursesPage() {
     setEditTitle(lesson.title);
     setEditDescription(lesson.description);
     setEditModuleId(lesson.module_id ?? '');
-    setEditDurationMinutes(String(Math.max(1, Math.round(lesson.duration_seconds / 60))));
     setAlert(null);
   };
 
@@ -516,7 +563,6 @@ export function AdminCoursesPage() {
         title: editTitle.trim(),
         description: editDescription.trim(),
         module_id: editModuleId || null,
-        duration_seconds: Math.max(60, Math.round(Number(editDurationMinutes) * 60)),
       });
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? updated : l)));
       setEditingLessonId(null);
@@ -1011,22 +1057,13 @@ export function AdminCoursesPage() {
                     </select>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-2.5">
+                  <div>
                     <Input
-                      label="Order"
+                      label="Lesson Order"
                       type="number"
                       min={1}
                       value={newLessonOrder}
                       onChange={(e) => setNewLessonOrder(e.target.value)}
-                      required
-                    />
-                    <Input
-                      label="Minutes"
-                      type="number"
-                      min={1}
-                      max={720}
-                      value={newLessonDurationMinutes}
-                      onChange={(e) => setNewLessonDurationMinutes(e.target.value)}
                       required
                     />
                   </div>
@@ -1073,6 +1110,12 @@ export function AdminCoursesPage() {
                           onChange={(e) => {
                             const f = e.target.files?.[0] ?? null;
                             setNewLessonVideoFile(f);
+                            setDetectedNewDurationSeconds(0);
+                            if (f) {
+                              void detectLocalVideoDurationSeconds(f).then((sec) => {
+                                setDetectedNewDurationSeconds(sec);
+                              });
+                            }
                           }}
                         />
                       </label>
@@ -1080,10 +1123,17 @@ export function AdminCoursesPage() {
                         <span className="inline-flex items-center gap-2 text-xs text-[#0F172A] break-all">
                           <Film className="h-3.5 w-3.5 text-[#2563EB] shrink-0" />
                           {newLessonVideoFile.name} (
-                          {(newLessonVideoFile.size / (1024 * 1024)).toFixed(1)} MB)
+                          {(newLessonVideoFile.size / (1024 * 1024)).toFixed(1)} MB
+                          {detectedNewDurationSeconds > 0
+                            ? ` • ${formatDurationSeconds(detectedNewDurationSeconds)} detected`
+                            : ''}
+                          )
                           <button
                             type="button"
-                            onClick={() => setNewLessonVideoFile(null)}
+                            onClick={() => {
+                              setNewLessonVideoFile(null);
+                              setDetectedNewDurationSeconds(0);
+                            }}
                             className="text-[#64748B] hover:text-red-600"
                             aria-label="Clear selected video"
                           >
@@ -1172,13 +1222,16 @@ export function AdminCoursesPage() {
                                 onChange={(e) => setEditTitle(e.target.value)}
                               />
                             </div>
-                            <Input
-                              label="Duration (minutes)"
-                              type="number"
-                              min={1}
-                              value={editDurationMinutes}
-                              onChange={(e) => setEditDurationMinutes(e.target.value)}
-                            />
+                            <div className="space-y-1.5">
+                              <span className="block text-sm font-medium text-[#0F172A]">
+                                Video duration
+                              </span>
+                              <div className="flex min-h-[44px] items-center rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 text-xs font-medium text-[#64748B]">
+                                {lesson.duration_seconds > 0
+                                  ? `${formatDurationSeconds(lesson.duration_seconds)} (auto-detected from video)`
+                                  : 'Auto-detected once video is uploaded'}
+                              </div>
+                            </div>
                           </div>
 
                           <div className="space-y-1.5">
@@ -1277,7 +1330,9 @@ export function AdminCoursesPage() {
                                   </span>
                                 )}
                                 <span>
-                                  {formatDurationSeconds(lesson.duration_seconds)}
+                                  {lesson.duration_seconds > 0
+                                    ? formatDurationSeconds(lesson.duration_seconds)
+                                    : 'Duration auto-detected from video'}
                                 </span>
                                 {lesson.mux_asset_id && (
                                   <span className="inline-flex items-center gap-1 min-w-0">
